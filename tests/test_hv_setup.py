@@ -37,10 +37,10 @@ class ProfileTests(unittest.TestCase):
 
     def test_bus_comes_from_soc(self):
         data = snapshot()
-        soc = bytearray(data['5500/7']); soc[1] = 2; data['5500/7'] = bytes(soc)
+        soc = bytearray(data['5500/7']); soc[0] = 9; data['5500/7'] = bytes(soc)  # CAN2
         plan = profile.prepare(data, profile.PROFILE)
         self.assertEqual(plan.bus, 2)
-        self.assertEqual(plan.changes['5500/0'][1], 2)
+        self.assertEqual(tuple(plan.changes['5500/0'][:2]), (9, 1))  # CAN2, standard ID
 
     def test_recognizes_configured_profile_and_preserves_custom_names(self):
         data = snapshot()
@@ -117,7 +117,7 @@ class ProfileTests(unittest.TestCase):
         data['5500/7'] = profile._crc(raw); cases.append(data)
         data = snapshot(); data['5500/22'] = bytes(84); cases.append(data)
         data = snapshot(); del data['5503/5']; cases.append(data)
-        data = snapshot(); raw = bytearray(data['5500/7']); raw[0] = 10
+        data = snapshot(); raw = bytearray(data['5500/7']); raw[0] = 11  # no fourth bus
         data['5500/7'] = bytes(raw); cases.append(data)
         for i, data in enumerate(cases):
             with self.subTest(case=i), self.assertRaises(ValueError):

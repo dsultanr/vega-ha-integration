@@ -80,8 +80,8 @@ class ClimateProfileTests(unittest.TestCase):
 
     def test_bus_inferred_and_signal_bits_do_not_include_neighbors(self):
         data = snapshot()
-        raw = bytearray(data['5500/43']); raw[1] = 2; data['5500/43'] = bytes(raw)
-        self.assertEqual(profile.prepare(data)['5500/0'][1], 2)
+        raw = bytearray(data['5500/43']); raw[0] = 9; data['5500/43'] = bytes(raw)  # CAN2
+        self.assertEqual(tuple(profile.prepare(data)['5500/0'][:2]), (9, 1))
         # Captured face/feet status bytes include fan=8 in the low nibble.
         for sid, byte, bit, samples in ((2924, 3, 0, [(0xA0, 0), (0xA3, 3), (0xA2, 2)]),
                                        (2925, 4, 4, [(0x18, 1), (0x38, 3)])):

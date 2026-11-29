@@ -2,7 +2,9 @@
 
 File layout (Vega Configurator 1.28.46):
   0..7    TEA CBC-MAC of bytes 8..end; the configurator rejects a file whose MAC does not match
-  8..23   b"SETTINGS\\" + 7 zero bytes
+  8..15   b"SETTINGS"
+  16      device type (sensor 1 dev_type; 0x5C for Vega MT X CAN)
+  17..23  7 zero bytes
   24..    records: id u16 LE, sub u16 LE, size u16 LE, data[size]
 
 The list of settings is the one the configurator itself reads ("считать всё", 120 ids
@@ -17,7 +19,9 @@ import struct
 from . import protocol
 
 _KEY = struct.unpack("<4I", bytes.fromhex("8a5221607006f547fbaa998dfa9eadc6"))
-_HEADER = b"SETTINGS\\" + bytes(7)
+_MAGIC = b"SETTINGS"
+DEVICE_TYPE = 0x5C  # Vega MT X CAN, the only tracker type this integration supports
+_HEADER = _MAGIC + bytes([DEVICE_TYPE]) + bytes(7)
 _M = 0xFFFFFFFF
 
 # USB password and server PINs (3255), device identifier (5504). The configurator saves

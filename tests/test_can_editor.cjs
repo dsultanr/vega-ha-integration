@@ -217,7 +217,7 @@ function commandEditor(action = 'preheat') {
   for (const index of [1, 10, 11]) {
     const s = attrs.scenarios[index];
     s.conditions = [{sensor: 1341, threshold: 1, comparison: 0}];
-    s.document.conditions = [{sensor: 1341, comparison: 'equal', value: 1}, null];
+    s.document.conditions = [{sensor: 1341, comparison: 'less', value: 1}, null];
   }
   attrs.command_bindings = {
     preheat: {setting_id: 1347, value: 1, scenario_routes: [{scenario: 3}]},
@@ -281,7 +281,7 @@ test('add scenario uses a free record and the original command trigger', () => {
   e.querySelector('#add-scenario').listeners.click();
   const doc = JSON.parse(e.querySelector('#slot-json').value);
   assert.equal(doc.scenarios[0].index, 0);
-  assert.deepEqual(doc.scenarios[0].conditions, [{sensor: 1341, comparison: 'equal', value: 0}, null]);
+  assert.deepEqual(doc.scenarios[0].conditions, [{sensor: 1341, comparison: 'less', value: 1}, null]);
   assert.equal(doc.scenarios[0].actions.can_script, null);
 });
 

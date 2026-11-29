@@ -272,7 +272,7 @@ function validateCommandDocument(doc) {
       if (c === null) continue;
       if (!c || Object.keys(c).some(k => !["sensor", "comparison", "value"].includes(k))) throw new Error("Неизвестное поле условия");
       integer(c.sensor, 65535, "sensor");
-      if (!c.sensor || !["equal", "greater", "changed"].includes(c.comparison) ||
+      if (!c.sensor || !["less", "greater", "changed", "equal"].includes(c.comparison) ||
           typeof c.value !== "number" || !Number.isFinite(c.value) || Math.abs(c.value) > 3.4028234663852886e38) throw new Error("Проверьте sensor, comparison и числовой value");
     }
     const a = s.actions;
@@ -293,7 +293,7 @@ function validateCommandDocument(doc) {
 function scenarioSummary(s) {
   const doc = s.document || s;
   const conditions = (doc.conditions || []).filter(Boolean).map(c =>
-    c.comparison === "changed" ? `изменение ${c.sensor}` : `${c.sensor} ${c.comparison === "equal" ? "стал =" : "стал >"} ${c.value}`);
+    c.comparison === "changed" ? `изменение ${c.sensor}` : `${c.sensor} ${({less: "стал <", equal: "стал ="})[c.comparison] || "стал >"} ${c.value}`);
   const a = doc.actions || {};
   const actions = [];
   if (a.external_output_on) actions.push(`${1340 + a.external_output_on}=1${a.external_output_on_seconds ? ` на ${a.external_output_on_seconds} с` : ""}`);
@@ -807,7 +807,7 @@ class VegaCanEditor extends HTMLElement {
           <div class="preview" id="command-preview"></div>
           <details id="command-advanced"><summary>Условия и CAN-кадры (JSON)</summary>
           <div class="hint">Сценарии задают условия и действия с выходами; scripts содержит связанные CAN-кадры. Порядок действий сценария не задаётся порядком полей JSON.</div>
-          <details><summary>Поля редактора</summary><div class="hint">conditions: два условия или null. comparison: equal — стал равен, greater — стал больше, changed — любое изменение. match: any — ИЛИ, all — И. external_output_on/off: номер внешнего выхода 1–15 (ID = 1340 + номер), 0 — действие не выбрано. *_seconds: время 0–255 с, как в конфигураторе. can_script: слот 0–7 или null. Не удаляйте сценарий из списка: для отключения задайте оба условия null.</div></details>
+          <details><summary>Поля редактора</summary><div class="hint">conditions: два условия или null. comparison: less — стал меньше, greater — стал больше, changed — любое изменение, equal — стал равен. match: any — ИЛИ, all — И. external_output_on/off: номер внешнего выхода 1–15 (ID = 1340 + номер), 0 — действие не выбрано. *_seconds: время 0–255 с, как в конфигураторе. can_script: слот 0–7 или null. Не удаляйте сценарий из списка: для отключения задайте оба условия null.</div></details>
           <button class="btn sec" id="add-scenario" ${action ? "" : "hidden"}>Добавить сценарий для этой команды</button>
           <textarea class="json-area" id="slot-json" aria-label="JSON команды"></textarea></details>
           <div class="error" id="editor-error" role="alert"></div>
@@ -845,7 +845,9 @@ class VegaCanEditor extends HTMLElement {
         if (!free) throw new Error("Нет свободного сценария");
         const b = this._editorBinding;
         current.scenarios.push({index: free.index, ...JSON.parse(JSON.stringify(free.document)),
-          conditions: [{sensor: b.setting_id, comparison: "equal", value: b.value}, null]});
+          // Same shape as the factory scenarios: «стал > value-1» to switch on, «стал < 1» to switch off.
+          conditions: [b.value > 0 ? {sensor: b.setting_id, comparison: "greater", value: b.value - 1}
+                                   : {sensor: b.setting_id, comparison: "less", value: 1}, null]});
         textarea.value = JSON.stringify(current, null, 2);
         preview();
       } catch (e) { this.querySelector("#editor-error").textContent = e.message; }

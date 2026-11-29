@@ -8,7 +8,8 @@ from __future__ import annotations
 import binascii
 import struct
 
-from .hv_profile import PROFILE, PROFILE_NAME, _crc, _same_sensor, empty_slot, soc_bus
+from .hv_profile import (ID_STANDARD, PROFILE, PROFILE_NAME, _crc, _same_sensor, empty_slot, header_ok,
+                         record_bus, soc_bus)
 
 SENSOR_IDS = (2924, 2925)
 PERIOD = bytes.fromhex("00050000")
@@ -22,7 +23,7 @@ def sensor_record(sid: int, bus: int) -> bytes:
         raise ValueError("Unsupported climate sensor or CAN bus")
     seat = sid == 2924
     raw = bytearray(84)
-    raw[0], raw[1], raw[8] = 8, bus, 1  # tested record format, UINT8
+    raw[0], raw[1], raw[8] = 8 | (bus - 1), ID_STANDARD, 1  # bus, standard ID, UINT8
     struct.pack_into("<H", raw, 9, sid)
     name = "Rear right seat heat" if seat else "Climate air distribution"
     raw[11:42] = name.encode("ascii").ljust(31, b"\0")
@@ -43,10 +44,10 @@ def heater_bus(slots: list[bytes]) -> int:
     expected = bytearray(sensor_record(2924, 1))
     struct.pack_into("<I", expected, 42, 0x3A9)
     expected[46:57] = bytes(9) + bytes((3, 1))
-    if (len(anchors) != 1 or anchors[0][0] not in (8, 9) or anchors[0][8] != 1
-            or anchors[0][1] not in (1, 2, 3) or anchors[0][42:] != expected[42:]):
+    if (len(anchors) != 1 or not header_ok(anchors[0]) or anchors[0][8] != 1
+            or anchors[0][1] != ID_STANDARD or anchors[0][42:] != expected[42:]):
         raise ValueError("Декодер обогрева руля не соответствует профилю F515 / i-Space 4WD")
-    return anchors[0][1]
+    return record_bus(anchors[0])
 
 
 # The climate form writes CAN commands captured on one vehicle only. Other
@@ -77,7 +78,7 @@ def verify_vehicle(snapshot: dict[str, bytes], profile: str, firmware: str | Non
             raise ValueError(f"{key}: неполный снимок настроек; перечитайте трекер")
     slots = [snapshot[f"5500/{i}"] for i in range(128)]
     for i, raw in enumerate(slots):
-        if (raw[0] not in (8, 9) or raw[1] not in (0, 1, 2, 3) or raw[2:6] != bytes(4)
+        if (not header_ok(raw)
                 or raw[6:8] != struct.pack("<H", binascii.crc_hqx(raw[42:], 65535))):
             raise ValueError(f"5500/{i}: неизвестный формат CAN; проверка отменена")
     return {"profile": PROFILE, "profile_name": PROFILE_NAME, "firmware": VERIFIED_FIRMWARE,
@@ -92,8 +93,7 @@ def prepare(snapshot: dict[str, bytes]) -> dict[str, bytes]:
             raise ValueError(f"Incomplete snapshot: {key}")
     slots = [snapshot[f"5500/{i}"] for i in range(128)]
     for i, raw in enumerate(slots):
-        if (raw[0] not in (8, 9) or raw[1] not in (0, 1, 2, 3)
-                or raw[2:6] != bytes(4)
+        if (not header_ok(raw)
                 or raw[6:8] != struct.pack("<H", binascii.crc_hqx(raw[42:], 65535))):
             raise ValueError(f"Unknown CAN format or invalid CRC: 5500/{i}")
     for group in range(6):

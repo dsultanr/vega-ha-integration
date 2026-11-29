@@ -23,6 +23,21 @@ READS = ([(5500, slot, 84) for slot in range(128)]
          + [(3004, sid, 4) for sid in SENSOR_IDS])
 
 
+# Setting 5500 header, per Vega Configurator 1.28.46 (CommonCanSettingModel): byte 0 bits 0..2 are
+# the CAN bus minus one and bit 3 is always set; byte 1 bits 0..2 are the ID format (0 empty slot,
+# 1 Standard, 2 Extended, 3 J1939 PGN) and bit 7 marks an encrypted record.
+ID_STANDARD = 1
+
+
+def header_ok(raw: bytes) -> bool:
+    """Plain record on CAN1..CAN3 with a known ID format."""
+    return raw[0] & 0xf8 == 8 and raw[0] & 7 < 3 and raw[1] in (0, 1, 2, 3) and raw[2:6] == bytes(4)
+
+
+def record_bus(raw: bytes) -> int:
+    return (raw[0] & 7) + 1
+
+
 def _crc(raw: bytearray) -> bytes:
     struct.pack_into("<H", raw, 6, binascii.crc_hqx(raw[42:], 65535))
     return bytes(raw)
@@ -41,7 +56,7 @@ def sensor_record(sid: int, bus: int) -> bytes:
         raise ValueError("Неподдерживаемый датчик или CAN-шина")
     voltage = sid == 2922
     raw = bytearray(84)
-    raw[0], raw[1], raw[8] = 8, bus, 4  # tested record format, bus, FLOAT32
+    raw[0], raw[1], raw[8] = 8 | (bus - 1), ID_STANDARD, 4  # bus, standard ID, FLOAT32
     struct.pack_into("<H", raw, 9, sid)
     name = "HV battery voltage (V)" if voltage else "HV battery current (A)"
     raw[11:42] = name.encode("ascii").ljust(31, b"\0")
@@ -76,13 +91,13 @@ def soc_bus(slots: list[bytes]) -> int:
     if len(socs) != 1:
         raise ValueError("Не найден единственный датчик SoC для этого профиля")
     soc = socs[0]
-    if not (soc[0] == 8 and soc[1] in (1, 2, 3) and soc[2:6] == bytes(4)
+    if not (header_ok(soc) and soc[1] == ID_STANDARD
             and soc[8] == 1 and soc[42:46] == struct.pack("<I", 0x104)
             and soc[55:57] == bytes((10, 0x99))
             and soc[57:81] == struct.pack("<QQff", 0, 1023, 0.1, 0)
             and soc[81:] == bytes(3)):
         raise ValueError("Датчик SoC не соответствует проверенной раскладке CAN 0x104")
-    return soc[1]
+    return record_bus(soc)
 
 
 def prepare(snapshot: dict[str, bytes], profile: str) -> Plan:
@@ -94,7 +109,7 @@ def prepare(snapshot: dict[str, bytes], profile: str) -> Plan:
             raise ValueError(f"{key}: неполный снимок настроек; перечитайте трекер")
     slots = [snapshot[f"5500/{i}"] for i in range(128)]
     for i, raw in enumerate(slots):
-        if raw[0] not in (8, 9) or raw[1] not in (0, 1, 2, 3) or raw[2:6] != bytes(4):
+        if not header_ok(raw):
             raise ValueError(f"5500/{i}: неизвестный формат CAN; запись отменена")
         if raw[6:8] != struct.pack("<H", binascii.crc_hqx(raw[42:], 65535)):
             raise ValueError(f"5500/{i}: контрольная сумма не совпадает")

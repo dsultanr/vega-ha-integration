@@ -65,7 +65,7 @@ class ScenarioCodecTests(unittest.TestCase):
                            ("external_output_on_seconds", 256), ("external_output_off_seconds", True),
                            ("can_script", 8), ("can_script", True)]:
             d = copy.deepcopy(baseline); d["actions"][field] = bad; cases.append(d)
-        for field, bad in [("sensor", 0), ("sensor", "1347"), ("comparison", "less"),
+        for field, bad in [("sensor", 0), ("sensor", "1347"), ("comparison", "lesser"),
                            ("value", float("nan")), ("value", float("inf")), ("value", 1e100), ("value", True)]:
             d = copy.deepcopy(baseline); d["conditions"][0][field] = bad; cases.append(d)
         cases += [{**baseline, "match": "AND"}, {**baseline, "conditions": []}, {**baseline, "raw": "00"}]
@@ -76,8 +76,10 @@ class ScenarioCodecTests(unittest.TestCase):
     def test_remote_command_includes_scenarios_without_can_action(self):
         scenarios = [protocol.decode_scenario(raw, i) for i, raw in SCENARIOS.items()]
         bindings = protocol.command_script_bindings(scenarios)
-        self.assertEqual([r["scenario"] for r in bindings["remote_on"]["scenario_routes"]], [1, 10, 11])
-        self.assertEqual(bindings["remote_on"]["slots"], [])
+        # Scenarios 1, 10 and 11 wait for «1341 стал меньше 1», i.e. Remote OFF (1341 = 0).
+        self.assertEqual([r["scenario"] for r in bindings["remote_off"]["scenario_routes"]], [1, 10, 11])
+        self.assertEqual(bindings["remote_off"]["slots"], [])
+        self.assertEqual(bindings["remote_on"]["scenario_routes"], [])
 
 
 class CommandSaveTests(unittest.IsolatedAsyncioTestCase):

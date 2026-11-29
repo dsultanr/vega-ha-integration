@@ -68,7 +68,9 @@ CAN_SCRIPT_SIZE = 82
 CAN_SCRIPT_COUNT = 8
 SCENARIO_COUNT = 25
 SCENARIO_SIZE = 50
-SCENARIO_COMPARISONS = {"equal": 0, "greater": 1, "changed": 2}
+# Condition codes of Setting 4001, per Vega Configurator 1.28.46 (ScenarioWidget): 0 «Стали меньше»,
+# 1 «Стали больше», 2 «Изменились», 3 «Стали равны». Factory profiles use only 0 and 1.
+SCENARIO_COMPARISONS = {"less": 0, "greater": 1, "changed": 2, "equal": 3}
 
 # CAN script slots provisioned in Setting 5502 (reference / provisioning only).
 CAN_SCRIPTS = {
@@ -603,7 +605,7 @@ def decode_scenario(buf: bytes, index: int) -> dict:
     for off in (0, 8):
         sensor, threshold, comparison = struct.unpack_from("<HfB", buf, off)
         if sensor:
-            if not math.isfinite(threshold) or comparison not in (0, 1, 2):
+            if not math.isfinite(threshold) or comparison not in (0, 1, 2, 3):
                 raise ValueError(f"Сценарий {index}: неизвестное условие")
             conditions.append({"sensor": sensor, "threshold": threshold, "comparison": comparison})
     selector = buf[49] >> 2
@@ -668,7 +670,7 @@ def build_scenario_from_dict(spec: dict, original: bytes) -> bytes:
         _integer(condition["sensor"], 1, 65535, "sensor")
         comparison = condition["comparison"]
         if not isinstance(comparison, str) or comparison not in SCENARIO_COMPARISONS:
-            raise ValueError("comparison: equal, greater или changed")
+            raise ValueError("comparison: less, greater, changed или equal")
         value = condition["value"]
         if type(value) not in (int, float):
             raise ValueError("value: требуется конечное число float32")
@@ -714,13 +716,15 @@ def _scenarios_complete(scenarios: list[dict]) -> bool:
 def _trigger_value(condition: dict) -> int | None:
     """Value to write so that the condition fires; None when it cannot be told."""
     threshold = condition["threshold"]
-    if condition["comparison"] == 0:      # became equal
-        value = int(threshold) if threshold == int(threshold) else None
+    if condition["comparison"] == 0:      # became less
+        value = math.ceil(threshold) - 1
     elif condition["comparison"] == 1:    # became greater
         value = math.floor(threshold) + 1
+    elif condition["comparison"] == 3:    # became equal
+        value = int(threshold) if threshold == int(threshold) else None
     else:                                 # changed
-        value = 1
-    return value if value is not None and 0 < value <= 255 else None
+        return 1
+    return value if value is not None and 0 <= value <= 255 else None
 
 
 def resolve_commands(scenarios: list[dict]) -> dict:
@@ -813,9 +817,10 @@ def command_script_bindings(scenarios: list[dict]) -> dict:
             matches = []
             for c in conditions:
                 match = c["sensor"] == spec["setting_id"] and (
-                    (c["comparison"] == 0 and spec["val"] == c["threshold"])
+                    (c["comparison"] == 0 and spec["val"] < c["threshold"])
                     or (c["comparison"] == 1 and spec["val"] > c["threshold"])
                     or c["comparison"] == 2
+                    or (c["comparison"] == 3 and spec["val"] == c["threshold"])
                 )
                 matches.append(match)
             if any(matches):
