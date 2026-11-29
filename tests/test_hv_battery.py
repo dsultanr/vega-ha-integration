@@ -55,27 +55,32 @@ class BatteryTests(unittest.TestCase):
 
     def test_missing_current_updates_expire_even_if_voltage_keeps_arriving(self):
         self.pair()
-        self.put(hv.VOLTAGE, 362, 1090)
-        result = self.battery.snapshot(1090, True)
+        self.put(hv.VOLTAGE, 362, 1300)
+        result = self.battery.snapshot(1300, True)
         self.assertEqual(result[hv.VOLTAGE], 362)
         self.assertIsNone(result[hv.CURRENT])
         self.assertIsNone(result[hv.POWER])
 
     def test_age_boundary(self):
         self.pair()
-        self.assertIsNotNone(self.battery.snapshot(1089.999, True)[hv.POWER])
-        self.assertEqual(self.battery.snapshot(1090, True), dict.fromkeys(hv.OUTPUTS))
+        self.assertIsNotNone(self.battery.snapshot(1299.999, True)[hv.POWER])
+        self.assertEqual(self.battery.snapshot(1300, True), dict.fromkeys(hv.OUTPUTS))
 
     def test_offline_values_are_unavailable(self):
         self.pair()
         self.assertEqual(self.battery.snapshot(1001, False), dict.fromkeys(hv.OUTPUTS))
 
-    def test_new_voltage_does_not_multiply_old_current(self):
+    def test_new_voltage_pairs_with_the_unchanged_current(self):
+        # The tracker sends a value when it changes: a current that was not
+        # sent again is still the current, until it expires.
         self.pair()
         self.put(hv.VOLTAGE, 380, 1030)
-        self.assertIsNone(self.battery.snapshot(1030, True)[hv.POWER])
+        self.assertEqual(self.battery.snapshot(1030, True)[hv.POWER], 0.988)
         self.put(hv.CURRENT, 10, 1031)
         self.assertEqual(self.battery.snapshot(1031, True)[hv.POWER], 3.8)
+        self.put(hv.VOLTAGE, 381, 1299)
+        self.assertEqual(self.battery.snapshot(1330, True)[hv.POWER], 3.81)
+        self.assertIsNone(self.battery.snapshot(1331, True)[hv.POWER])   # the current expired
 
     def test_different_transports_never_form_pair(self):
         self.put(hv.VOLTAGE, 360, source='combine')
@@ -99,7 +104,7 @@ class BatteryTests(unittest.TestCase):
             self.assertIsNone(self.battery.snapshot(1001, True)[hv.POWER])
 
     def test_old_history_does_not_resurrect_readings(self):
-        self.assertFalse(self.put(hv.VOLTAGE, 380, 900, 'combine', 1000))
+        self.assertFalse(self.put(hv.VOLTAGE, 380, 700, 'combine', 1000))
         self.assertIsNone(self.battery.snapshot(1000, True)[hv.VOLTAGE])
 
     def test_replay_never_refreshes_expiry_or_rolls_back_latest(self):
@@ -107,7 +112,7 @@ class BatteryTests(unittest.TestCase):
         self.assertFalse(self.put(hv.VOLTAGE, 370, 1000, 'combine', 1020))
         self.assertFalse(self.put(hv.VOLTAGE, 380, 999, 'combine', 1020))
         self.assertEqual(self.battery.snapshot(1020, True)[hv.VOLTAGE], 360)
-        self.assertIsNone(self.battery.snapshot(1090, True)[hv.VOLTAGE])
+        self.assertIsNone(self.battery.snapshot(1300, True)[hv.VOLTAGE])
 
     def test_missing_or_future_message_timestamp_is_not_live(self):
         for observed in (None, float('nan'), float('inf'), 1006):
@@ -116,15 +121,15 @@ class BatteryTests(unittest.TestCase):
 
     def test_delayed_message_expires_by_measurement_time(self):
         self.put(hv.VOLTAGE, 360, 1000, 'combine', 1080)
-        self.assertEqual(self.battery.next_expiry(1080), 1090)
-        self.assertIsNone(self.battery.snapshot(1090, True)[hv.VOLTAGE])
+        self.assertEqual(self.battery.next_expiry(1080), 1300)
+        self.assertIsNone(self.battery.snapshot(1300, True)[hv.VOLTAGE])
 
     def test_independent_expirations_are_scheduled(self):
         self.put(hv.VOLTAGE, 360, 1000)
         self.put(hv.CURRENT, 3, 1001)
-        self.assertEqual(self.battery.next_expiry(1001), 1090)
-        self.assertEqual(self.battery.next_expiry(1090), 1091)
-        self.assertIsNone(self.battery.next_expiry(1091))
+        self.assertEqual(self.battery.next_expiry(1001), 1300)
+        self.assertEqual(self.battery.next_expiry(1300), 1301)
+        self.assertIsNone(self.battery.next_expiry(1301))
 
 
 if __name__ == '__main__':

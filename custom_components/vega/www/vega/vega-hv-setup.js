@@ -84,7 +84,7 @@ class VegaHvSetup extends HTMLElement {
     $("#hv-control").hidden = !ready || !!attrs.direct_control;
     $("#hv-plan").hidden = !ready;
     $("#hv-plan").textContent = ready
-      ? "Будут настроены датчики напряжения и тока с периодом записи 5 секунд. Исходные настройки сохранятся в резервной копии." : "";
+      ? "Будут настроены датчики напряжения и тока с передачей раз в 200 секунд и при изменении на 1 В / 1 А. Исходные настройки сохранятся в резервной копии." : "";
     const progress = attrs.hv_setup;
     const active = this._busy && validEntry && ["reading", "writing"].includes(progress?.phase);
     $("#hv-status").textContent = active

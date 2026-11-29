@@ -17,7 +17,11 @@ PROFILE_NAME = "F515 / i-Space 4WD"
 PROFILE_2025 = "ispace_2025"
 PROFILES = {PROFILE: PROFILE_NAME, PROFILE_2025: "i-Space 2025 (не проверено на автомобиле)"}
 SENSOR_IDS = (2922, 2923)
-PERIOD = bytes.fromhex("00050000")
+# Transmit record 3004: not with every track point, every 200 s, and on a change
+# of 1 V / 1 A — the same record the tracker's stock sensors use. A parked car
+# then sends a reading every 200 s instead of every 5 s.
+PERIOD = bytes.fromhex("00c80001")
+PERIOD_SECONDS = 200
 READS = ([(5500, slot, 84) for slot in range(128)]
          + [(5503, group, 233) for group in range(6)]
          + [(3004, sid, 4) for sid in SENSOR_IDS])
@@ -81,7 +85,7 @@ class Plan:
     def summary(self) -> dict:
         return {"profile": self.profile, "profile_name": PROFILES[self.profile],
                 "configured": not self.changes, "bus": self.bus,
-                "period_seconds": 5, "sensors": self.sensors,
+                "period_seconds": PERIOD_SECONDS, "sensors": self.sensors,
                 "change_count": len(self.changes)}
 
 

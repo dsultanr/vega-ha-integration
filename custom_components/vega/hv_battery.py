@@ -1,7 +1,10 @@
 """Fresh, signed traction-battery measurements from the configured Vega sensors.
 
-The tracker scales CAN data to volts/amps. Only multiply a recent pair from the
-same transport; replayed Combine history must never become instantaneous power.
+The tracker scales CAN data to volts/amps and sends a reading every 200 s and
+whenever it changes by 1 V / 1 A, so the latest voltage and the latest current
+are both current until they expire, even when they arrived in different
+messages. Only values of the same transport are multiplied; replayed Combine
+history must never become instantaneous power.
 """
 from __future__ import annotations
 
@@ -13,8 +16,10 @@ CURRENT = "hv_battery_current"
 POWER = "hv_battery_power"
 INPUTS = (VOLTAGE, CURRENT)
 OUTPUTS = (*INPUTS, POWER)
-MAX_AGE = 90.0
-MAX_PAIR_SKEW = 5.0
+# The tracker sends a reading every 200 s and on a change of 1 V / 1 A
+# (hv_profile.PERIOD), so an unchanged value stays valid between two sends.
+MAX_AGE = 300.0
+MAX_PAIR_SKEW = MAX_AGE
 MAX_FUTURE_SKEW = 5.0
 
 

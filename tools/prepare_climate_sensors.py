@@ -28,7 +28,7 @@ def main():
     snapshot = {key: bytes.fromhex(value) for key, value in raw.items()}
     changes = profile.prepare(snapshot)
     print(json.dumps({"profile": "f515_climate", "sensor_ids": profile.SENSOR_IDS,
-                      "period_seconds": 5, "can_timeout_seconds": 15,
+                      "period_seconds": 200, "on_change": 1, "can_timeout_seconds": 15,
                       "changes": [{"key": key, "before": snapshot[key].hex(),
                                    "after": value.hex()} for key, value in changes.items()]}, indent=2))
 

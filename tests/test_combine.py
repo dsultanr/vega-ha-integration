@@ -225,19 +225,20 @@ class HvIngestTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(runtime_module.time, 'time', return_value=1000):
             self.rt._combine_last_seen = 1000
             await self.packet(1000, [(2922, 360), (2923, 3)])
-        with patch.object(runtime_module.time, 'time', return_value=1100):
-            self.rt._combine_last_seen = 1100
+        with patch.object(runtime_module.time, 'time', return_value=1400):
+            self.rt._combine_last_seen = 1400
             await self.packet(1000, [(2922, 360), (2923, 3)])
             data = self.rt.snapshot()
         self.assertTrue(data['is_online'])
         self.assertIsNone(data['hv_battery_power'])
 
-    async def test_separate_combine_messages_are_not_one_sample(self):
+    async def test_separate_combine_messages_pair_while_both_are_fresh(self):
+        # Sent on change: the voltage and the current come in different messages.
         with patch.object(runtime_module.time, 'time', return_value=1000):
             self.rt._combine_last_seen = 1000
             await self.packet(990, [(2922, 360)])
             await self.packet(1000, [(2923, 3)])
-            self.assertIsNone(self.rt.snapshot()['hv_battery_power'])
+            self.assertEqual(self.rt.snapshot()['hv_battery_power'], 1.08)
 
     async def test_binary_reply_ingestion_uses_physical_float_units(self):
         with patch.object(runtime_module.time, 'time', return_value=1000):

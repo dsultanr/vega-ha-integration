@@ -12,7 +12,8 @@ from .hv_profile import (ID_STANDARD, PROFILE, PROFILE_NAME, _crc, _same_sensor,
                          record_bus, soc_bus)
 
 SENSOR_IDS = (2924, 2925)
-PERIOD = bytes.fromhex("00050000")
+# Transmit record 3004: every 200 s and on any change, as the stock sensors.
+PERIOD = bytes.fromhex("00c80001")
 READS = ([(5500, slot, 84) for slot in range(128)]
          + [(5503, group, 233) for group in range(6)]
          + [(3004, sid, 4) for sid in SENSOR_IDS])
