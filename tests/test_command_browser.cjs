@@ -112,7 +112,7 @@ print(json.dumps(p.decode_can_script(raw)))
     assert.equal(await page.locator('.slot-row').count(), 8);
     await page.locator('#tab-commands').click();
     await page.setViewportSize({width: 390, height: 844});
-    await page.locator('.command-row').filter({has: page.locator('.slot-title', {hasText: /^Remote On$/})}).getByRole('button').click();
+    await page.locator('.command-row').filter({has: page.locator('.slot-title', {hasText: /^Отключить прогрев$/})}).getByRole('button').click();
     const remote = JSON.parse(await page.locator('#slot-json').inputValue());
     assert.deepEqual(remote.scenarios.map(s => s.index), [1, 10, 11]);
     assert.deepEqual(remote.scripts, []);

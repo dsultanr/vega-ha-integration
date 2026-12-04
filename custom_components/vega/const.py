@@ -8,7 +8,7 @@ DOMAIN = "vega"
 
 # Bundled hold-to-confirm Lovelace card (independent of the evolute integration).
 # Bump CARD_VERSION together with the JS so the cache-buster forces a reload.
-CARD_VERSION = "0.3.13"
+CARD_VERSION = "0.3.14"
 PANEL_PATH = "vega-config"
 CARD_FILENAME = "vega-hold-button.js"
 CARD_URL = f"/local/vega/{CARD_FILENAME}"
@@ -210,6 +210,14 @@ BINARY_SENSOR_TYPES = {
     "combine_copy": ("Combine Copy Server", BinarySensorDeviceClass.CONNECTIVITY, "combine_copy_ok"),
 }
 
+# Buttons that exist only when the tracker's slots 5 and 6 hold the owner's own scripts
+# (protocol.OPTIONAL_SLOTS). A tracker without them gets no such button, and one left by an
+# earlier version is removed. Same tuple as in BUTTON_TYPES.
+OPTIONAL_BUTTON_TYPES = {
+    "remote_on": ("Remote On", "remote_on", "mdi:car-connected", None),
+    "remote_off": ("Remote Off", "remote_off", "mdi:car-off", None),
+}
+
 # Button definitions: (name, action, icon, confirm_key).
 # ``action`` indexes protocol.COMMAND_MAP; ``confirm_key`` names the snapshot key
 # whose change confirms the command landed (None = no observable state).
@@ -221,8 +229,6 @@ BUTTON_TYPES = {
     "unlock": ("Unlock", "unlock", "mdi:lock-open", "central_lock"),
     "cooling": ("Cooling On", "cooling", "mdi:snowflake", None),
     "preheat": ("Preheat On", "preheat", "mdi:radiator", None),
-    "remote_on": ("Remote On", "remote_on", "mdi:car-connected", None),
-    "remote_off": ("Remote Off", "remote_off", "mdi:car-off", None),
     "horn": ("Horn", "horn", "mdi:bullhorn", None),
     "preheat_off": ("Preheat Off", "preheat_off", "mdi:radiator-off", None),
     "cooling_off": ("Cooling Off", "cooling_off", "mdi:snowflake-off", None),

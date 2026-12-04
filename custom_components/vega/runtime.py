@@ -118,6 +118,16 @@ class VegaSession:
             "elapsed_ms": round((time.time() - t0) * 1000, 1),
         }
 
+    async def run_can_script(self, slot: int, timeout: float = 6.0) -> dict:
+        """Start the CAN script of a slot (COMMAND 0x43). The tracker answers <req> 01 00."""
+        req_id = self.get_next_req_id()
+        try:
+            res = await self._request(protocol.build_run_can_script_frame(req_id, slot), req_id, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"success": False, "error": "timeout"}
+        return {"success": res.get("subcmd") == 0x01 and res.get("result_code") == 0,
+                "slot": slot, "result_code": res.get("result_code")}
+
 
 class InjectionSession:
     """Injects queries/commands into a cloud-authenticated relayed session.
@@ -182,6 +192,16 @@ class InjectionSession:
             setting_id, sub_id, res.get("subcmd", -1), res.get("result_code"), data.hex(),
         )
         return {"success": res_code == 0, "setting_id": setting_id, "sub_id": sub_id, "result_code": res_code}
+
+    async def run_can_script(self, slot: int, timeout: float = 6.0) -> dict:
+        """Start the CAN script of a slot (COMMAND 0x43). The tracker answers <req> 01 00."""
+        req_id = self.get_next_req_id()
+        try:
+            res = await self._request(protocol.build_run_can_script_frame(req_id, slot), req_id, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"success": False, "error": "timeout"}
+        return {"success": res.get("subcmd") == 0x01 and res.get("result_code") == 0,
+                "slot": slot, "result_code": res.get("result_code")}
 
 
 # --- firmware / file-transfer capture ------------------------------------
@@ -456,6 +476,7 @@ class VegaRuntime:
         self._can_scripts: list[dict] = []  # decoded Setting 5502 slots
         self._slot_names: dict[int, str] = {}  # slot index -> name (for button labels)
         self._scripts_lock = asyncio.Lock()
+        self._direct_lock = asyncio.Lock()   # one direct start of a climate script at a time
         self._scenarios: list[dict] = []
         self._scenario_read_at: str | None = None
         self._profile_read: dict = {}  # progress and outcome of the last full profile read
@@ -1723,9 +1744,25 @@ class VegaRuntime:
         return protocol.command_script_bindings(self._scenarios if self._scenario_read_at else [])
 
     @property
+    def optional_commands_known(self) -> bool:
+        """The scenarios and all eight slots are read (or restored from disk): whether the
+        tracker has a button of protocol.OPTIONAL_SLOTS can be told."""
+        return bool(self._command_scenarios) and len(self._script_raws()) == protocol.CAN_SCRIPT_COUNT
+
+    @property
     def command_resolution(self) -> dict:
         """What each button will write, from the saved scenarios; the editor's bindings need a fresh read."""
-        return protocol.resolve_commands(self._command_scenarios)
+        return protocol.resolve_commands(self._command_scenarios, self._script_raws())
+
+    def _script_raws(self) -> dict[int, bytes]:
+        """The scripts as last read from the tracker, for the direct start of a climate script."""
+        raws = {}
+        for script in self._can_scripts:
+            try:
+                raws[script["slot"]] = bytes.fromhex(script["raw"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return raws
 
     @property
     def scenario_read_at(self) -> str | None:
@@ -1735,6 +1772,9 @@ class VegaRuntime:
         binding = self.command_bindings.get(action, {})
         if binding.get("status") == "single":
             return binding["slots"][0]
+        direct = self.command_resolution.get(action, {})
+        if direct.get("source") in ("direct", "custom") and "slot" in direct:
+            return direct["slot"]
         return None
 
     def _scripts_path(self) -> str:
@@ -2499,12 +2539,57 @@ class VegaRuntime:
                 await asyncio.sleep(delay)
         return False
 
+    async def _direct_start(self, session, action: str, slot: int) -> dict:
+        """1341 = 0, 1341 = 1, a pause, the script of the slot - as the Evolute cloud does.
+
+        The script is read again first: only a reference script is started, whatever was saved
+        earlier. An output raised without its script running is lowered again, otherwise the car
+        stays with the ignition on and no climate. Nothing switches 1341 off afterwards.
+        """
+        title = protocol.COMMAND_TITLES.get(action, action)
+        if not hasattr(session, "run_can_script"):
+            raise CommandError(f"Команда «{title}» недоступна: через эту сессию трекера скрипт напрямую не запускается")
+        if self._direct_lock.locked():
+            raise CommandError(f"Команда «{title}»: предыдущий запуск ещё выполняется")
+        async with self._direct_lock:
+            return await self._direct_sequence(session, action, slot, title)
+
+    async def _direct_sequence(self, session, action: str, slot: int, title: str) -> dict:
+        if await self._read_setting(session, 5502, slot, protocol.CAN_SCRIPT_SIZE) not in protocol.DIRECT_SCRIPT_REFERENCES[action]:
+            raise CommandError(f"Команда «{title}» недоступна: скрипт слота {slot} в трекере изменился, прочитайте настройки из трекера")
+        remote = protocol.REMOTE_LEVEL_SETTING
+        raised = False
+        try:
+            result = await session.set_setting(remote, 0, b"\x00")
+            if not result.get("success"):
+                raise CommandError(f"Vega command '{action}' was not accepted: {result}")
+            await asyncio.sleep(1.0)
+            raised = True   # from here the output may be up even if the answer is lost
+            result = await session.set_setting(remote, 0, b"\x01")
+            if not result.get("success"):
+                raise CommandError(f"Vega command '{action}' was not accepted: {result}")
+            await asyncio.sleep(protocol.DIRECT_SCRIPT_PAUSE)
+            result = await session.run_can_script(slot)
+            if not result.get("success"):
+                raise CommandError(f"Команда «{title}»: трекер не запустил скрипт слота {slot}: {result}")
+        except BaseException:
+            if raised:
+                try:
+                    await asyncio.shield(session.set_setting(remote, 0, b"\x00"))
+                    _LOGGER.warning("Vega: %s not started, output %s lowered again", action, remote)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.error("Vega: %s not started and output %s could not be lowered: %s", action, remote, err)
+            raise
+        _LOGGER.info("Vega: direct %s -> %s=1, script slot %s accepted", action, remote, slot)
+        return {**result, "setting_id": remote, "sub_id": 0}
+
     async def async_send_command(self, action: str) -> dict:
         if not self.direct_control:
             raise CommandError("Direct control is off; enable the 'Direct control' switch first.")
-        spec = protocol.COMMAND_MAP.get(action)
-        if spec is None:
+        if action not in protocol.COMMAND_MAP and action not in protocol.OPTIONAL_SLOTS:
             raise CommandError(f"Unknown Vega command '{action}'")
+        spec = protocol.COMMAND_MAP.get(action, {})
+        title = protocol.COMMAND_TITLES.get(action) or protocol.OPTIONAL_TITLES.get(action, action)
         # Prefer the proxy injection session (commands ride the cloud-authed relay);
         # otherwise use a locally-terminated authenticated session.
         session = self._inject_session or self._active_vega_session()
@@ -2516,9 +2601,11 @@ class VegaRuntime:
         # Nothing is read here: a command must not wait for 25 records.
         if not self._command_scenarios:
             raise CommandError("Сценарии трекера не прочитаны: откройте редактор команд и нажмите «Прочитать из трекера»")
-        chosen = protocol.resolve_commands(self._command_scenarios)[action]
+        chosen = protocol.resolve_commands(self._command_scenarios, self._script_raws())[action]
         if "error" in chosen:
-            raise CommandError(f"Команда «{protocol.COMMAND_TITLES.get(action, action)}» недоступна: {chosen['error']}")
+            raise CommandError(f"Команда «{title}» недоступна: {chosen['error']}")
+        if chosen.get("source") == "direct" and "slot" in chosen:
+            return await self._direct_start(session, action, chosen["slot"])
         spec = {**spec, **chosen}
         sid, sub, val = spec["setting_id"], spec["sub_id"], bytes([spec["val"]])
         # The car reacts to a 0->1 edge, not a level. If 1341 is already armed the

@@ -117,7 +117,7 @@ function escapeHtml(value) {
 
 const commandNames = {
   lock: "Закрыть ЦЗ", unlock: "Открыть ЦЗ", cooling: "Охлаждение", preheat: "Прогрев",
-  remote_on: "Remote On", remote_off: "Remote Off", horn: "Гудок",
+  horn: "Гудок",
   preheat_off: "Отключить прогрев", cooling_off: "Отключить охлаждение",
 };
 
@@ -771,14 +771,14 @@ class VegaCanEditor extends HTMLElement {
     for (const [action, title] of Object.entries(commandNames)) {
       const b = bindings[action];
       if (!b) continue;
+      // A command this tracker's scenarios do not run has nothing to edit here.
+      if (b.error && fresh) continue;
       const indices = (b.scenario_routes || []).map(r => r.scenario);
       const details = indices.map(index => {
         const s = scenarios.find(s => s.index === index);
         return s ? `Сценарий ${index}: ${scenarioSummary(s)}` : "";
       });
-      const sent = b.error && fresh
-        ? `Кнопка недоступна: ${b.error}.`
-        : `Команда HA: ${b.setting_id}=${b.value}${b.table_setting_id && b.table_setting_id !== b.setting_id ? " (по сценариям трекера; обычно " + b.table_setting_id + ")" : ""}.`;
+      const sent = `Команда HA: ${b.setting_id}=${b.value}${b.table_setting_id && b.table_setting_id !== b.setting_id ? " (по сценариям трекера; обычно " + b.table_setting_id + ")" : ""}.`;
       append(title, `${sent} ${details.join(" · ") || (fresh ? "Связанных сценариев нет" : "Сценарии ещё не прочитаны")}`, indices, action);
     }
   }
@@ -967,9 +967,7 @@ class VegaCanEditor extends HTMLElement {
     const lines = [];
     if (this._editorBinding) {
       const b = this._editorBinding;
-      lines.push(this._activeCommand === "remote_on"
-        ? "Кнопка HA: 1341=0 → пауза 1 с → 1341=1 (задано в интеграции)."
-        : `Кнопка HA: ${b.setting_id}=${b.value}.`);
+      lines.push(`Кнопка HA: ${b.setting_id}=${b.value}.`);
     }
     if (!doc.scenarios.length) lines.push("Связанных сценариев нет. Можно добавить новый сценарий для этой команды.");
     lines.push(...doc.scenarios.map(s => `Сценарий ${s.index}: ${scenarioSummary(s)}`));

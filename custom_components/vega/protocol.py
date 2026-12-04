@@ -308,6 +308,11 @@ def build_set_setting_frame(req_id: int, setting_id: int, sub_id: int, val: byte
     return build_frame(CMD_COMMAND, payload)
 
 
+def build_run_can_script_frame(req_id: int, slot: int) -> bytes:
+    # Subcmd 0x43 = start the CAN script of a slot (0-based), as the Evolute cloud does
+    return build_frame(CMD_COMMAND, struct.pack("<IBBB", req_id, SUBCMD_RUN_CAN_SCRIPT, 1, slot))
+
+
 CAN_SCRIPT_FORMAT_VERSION = 2
 
 
@@ -704,9 +709,44 @@ def build_scenario_from_dict(spec: dict, original: bytes) -> bytes:
 # "в охрану" is run by 1349 on ISpace_4wd and by 1346 on the 2025 profiles, where 1349 sounds the horn.
 COMMAND_SLOTS = {"lock": 0, "unlock": 1, "cooling": 2, "preheat": 4, "horn": 7}
 COMMAND_TITLES = {"lock": "Закрыть ЦЗ", "unlock": "Открыть ЦЗ", "cooling": "Охлаждение", "preheat": "Прогрев",
-                  "horn": "Гудок", "cooling_off": "Выключить охлаждение", "preheat_off": "Выключить прогрев",
-                  "remote_on": "Remote ON", "remote_off": "Remote OFF"}
+                  "horn": "Гудок", "cooling_off": "Выключить охлаждение", "preheat_off": "Выключить прогрев"}
 _COMMAND_SETTINGS = range(1341, 1356)  # the tracker's virtual outputs
+
+# Direct start of the climate scripts. In ISpace_2WD_17072026 no scenario starts "прогрев" and
+# "охлаждение" and no scenario listens to output 1341; the Evolute cloud raises 1341 itself (the
+# car switches the ignition on in about 3 s), starts the script with COMMAND 0x43 five seconds
+# later, and switches off with 1341 = 0. The button does the same only when the script in the slot
+# is byte for byte one of the references below - scripts seen working on a car (cloud capture of
+# 2026-12-01). The slot number or the script name proves nothing: ISpace_11092025 keeps another
+# "охлад" in slot 2. Output 1341 has no timer on this profile: nothing switches the climate off
+# by itself.
+SUBCMD_RUN_CAN_SCRIPT = 0x43
+DIRECT_SCRIPT_PAUSE = 5.0
+DIRECT_SCRIPT_SLOTS = {"preheat": 4, "cooling": 2}
+DIRECT_OFF_ACTIONS = ("preheat_off", "cooling_off")
+# Remote On / Remote Off exist only on a tracker whose owner replaced the factory boot scripts of
+# ISpace_4wd (slots 5 and 6) by his own: 1341 = 1 and 1341 = 0, named after the scripts read from
+# the slots. They are not in COMMAND_MAP and have no scenario to edit. With the factory script in
+# slot 5 the same 1341 = 1 is what the Evolute app sends to open the boot, so there is no button.
+OPTIONAL_SLOTS = {"remote_on": 5, "remote_off": 6}
+OPTIONAL_TITLES = {"remote_on": "Remote ON", "remote_off": "Remote OFF"}
+_EMPTY_SCRIPT_BODY = bytes.fromhex("20" + "048000000000000000000000000000" * 4 + "0100000000")   # bytes 16..81 of an unused slot
+FACTORY_4WD_BOOT_SCRIPTS = {     # ISpace_4wd, slots 5 and 6
+    5: bytes.fromhex(
+        "c1e0e3e0e6ede8ea20eef2eaf0fbf2fc2005801100000000000000000005000008809a000000031000ffff00002a00"
+        "0480000000000000000000000000000480000000000000000000000000000100000000"),
+    6: bytes.fromhex(
+        "e1e0e3e0e6ede8ea20e7e0eaf0fbf2fc2004809a000000010000ffff00002a00048000000000000000000000000000"
+        "0480000000000000000000000000000480000000000000000000000000000100000000"),
+}
+DIRECT_SCRIPT_REFERENCES = {
+    "preheat": {bytes.fromhex(
+        "eff0eee3f0e5e20000000000000000002008809403000001fc3f3f3f3f3f000008809403000001fcffff7f3f1f0000"
+        "048085000000017f403f00242400380480930000000102cfc3f0000000000100000000")},
+    "cooling": {bytes.fromhex(
+        "eef5ebe0e6e4e5ede8e500000000000020088085000000007f2c3f00242400380880940300000141000000000000"
+        "000480930000000100cfc3f00000100004809403000000fcffffff3f0a00000100000000")},
+}
 
 
 def _scenarios_complete(scenarios: list[dict]) -> bool:
@@ -727,15 +767,20 @@ def _trigger_value(condition: dict) -> int | None:
     return value if value is not None and 0 <= value <= 255 else None
 
 
-def resolve_commands(scenarios: list[dict]) -> dict:
+def resolve_commands(scenarios: list[dict], scripts: dict[int, bytes] | None = None) -> dict:
     """Setting to write for every button, taken from the tracker's own scenarios.
 
     Per action either {"setting_id", "sub_id", "val", "source"} or {"error": text}. Nothing is
     guessed: a button whose script no scenario starts is unavailable, and the table number is not
     sent when the tracker uses it for another button.
+
+    scripts ({slot: 82 bytes}, as read from the tracker) adds the direct start of the climate
+    scripts, source "direct" with the "slot" to start: only for a button the scenarios leave
+    unavailable, only when no scenario listens to output 1341, and only for a reference script.
+    With any of them "off" is 1341 = 0.
     """
     if not _scenarios_complete(scenarios):
-        return {action: {"error": "Сценарии трекера не прочитаны"} for action in COMMAND_MAP}
+        return {action: {"error": "Сценарии трекера не прочитаны"} for action in (*COMMAND_MAP, *OPTIONAL_SLOTS)}
     referenced = set()
     by_slot: dict[int, dict[int, int]] = {}
     for scenario in scenarios:
@@ -770,6 +815,32 @@ def resolve_commands(scenarios: list[dict]) -> dict:
             result[action] = {"error": f"в сценариях трекера нет запуска скрипта слота {COMMAND_SLOTS[action]}"}
         else:
             result[action] = {"error": f"сценарии трекера не используют команду {setting}"}
+    if scripts and REMOTE_LEVEL_SETTING not in referenced:
+        direct = [action for action, slot in DIRECT_SCRIPT_SLOTS.items()
+                  if "error" in result[action] and scripts.get(slot) in DIRECT_SCRIPT_REFERENCES[action]]
+        for action in direct:
+            result[action] = {"setting_id": REMOTE_LEVEL_SETTING, "sub_id": 0, "val": 1,
+                              "source": "direct", "slot": DIRECT_SCRIPT_SLOTS[action]}
+        for action in DIRECT_OFF_ACTIONS if direct else ():
+            if "error" in result[action]:
+                result[action] = {"setting_id": REMOTE_LEVEL_SETTING, "sub_id": 0, "val": 0, "source": "direct"}
+    result.update(_resolve_optional(scripts or {}, REMOTE_LEVEL_SETTING in referenced))
+    return result
+
+
+def _resolve_optional(scripts: dict[int, bytes], listens_to_remote: bool) -> dict:
+    """remote_on, remote_off: the owner's own scripts in slots 5 and 6 of a profile that listens to 1341."""
+    result = {action: {"error": f"в слоте {slot} трекера нет своего скрипта для этой команды"}
+              for action, slot in OPTIONAL_SLOTS.items()}
+
+    def own(slot: int) -> bool:
+        script = scripts.get(slot, b"")
+        return len(script) == CAN_SCRIPT_SIZE and script[16:] != _EMPTY_SCRIPT_BODY and script != FACTORY_4WD_BOOT_SCRIPTS[slot]
+
+    if listens_to_remote and own(5):
+        result["remote_on"] = {"setting_id": REMOTE_LEVEL_SETTING, "sub_id": 0, "val": 1, "source": "custom", "slot": 5}
+        if own(6):
+            result["remote_off"] = {"setting_id": REMOTE_LEVEL_SETTING, "sub_id": 0, "val": 0, "source": "custom", "slot": 6}
     return result
 
 
@@ -1034,7 +1105,5 @@ COMMAND_MAP: dict[str, dict] = {
     "cooling_off": {"setting_id": 1341, "sub_id": 0, "val": 0, "desc": "Выключить охлаждение (Setting 1341=0)"},
     "preheat": {"setting_id": 1347, "sub_id": 0, "val": 1, "desc": "Включить прогрев (Setting 1347=1)"},
     "preheat_off": {"setting_id": 1341, "sub_id": 0, "val": 0, "desc": "Выключить прогрев (Setting 1341=0)"},
-    "remote_on": {"setting_id": 1341, "sub_id": 0, "val": 1, "desc": "Remote ON (Setting 1341=1)"},
-    "remote_off": {"setting_id": 1341, "sub_id": 0, "val": 0, "desc": "Remote OFF (Setting 1341=0)"},
     "horn": {"setting_id": 1348, "sub_id": 0, "val": 1, "desc": "Гудок (Setting 1348=1)"},
 }

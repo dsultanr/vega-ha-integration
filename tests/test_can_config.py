@@ -64,8 +64,8 @@ class ProtocolTests(unittest.TestCase):
         for action, slot in {"lock": 0, "unlock": 1, "cooling": 2, "preheat": 4, "horn": 7}.items():
             self.assertEqual(bindings[action]["status"], "single")
             self.assertEqual(bindings[action]["slots"], [slot])
-        self.assertEqual(bindings["remote_on"]["status"], "none")
-        self.assertEqual(bindings["remote_off"]["slots"], [])
+        self.assertEqual(bindings["preheat_off"]["slots"], [])
+        self.assertNotIn("remote_on", bindings)
 
     def test_routes_follow_actual_scenario_not_old_slot_table(self):
         raws = dict(SCENARIOS)
@@ -256,7 +256,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_read_scenarios_and_invalidate_mapping_when_unavailable(self):
         await self.runtime.async_read_can_scripts()
         self.assertEqual(self.runtime.command_slot("unlock"), 1)
-        self.assertIsNone(self.runtime.command_slot("remote_on"))
+        self.assertIsNone(self.runtime.command_slot("preheat_off"))
         self.session.settings.pop((4001, 24))
         await self.runtime.async_read_can_scripts()
         self.assertIsNone(self.runtime.command_slot("unlock"))

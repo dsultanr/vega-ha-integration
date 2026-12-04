@@ -181,12 +181,6 @@ cards:
       - type: horizontal-stack
         cards:
           - type: custom:vega-hold-button
-            icon: mdi:car-connected
-            entity: button.vega_000000000000000_remote_on
-          - type: custom:vega-hold-button
-            icon: mdi:car-off
-            entity: button.vega_000000000000000_remote_off
-          - type: custom:vega-hold-button
             icon: mdi:bullhorn
             entity: button.vega_000000000000000_horn
             require_hold: false

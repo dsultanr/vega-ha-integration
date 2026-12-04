@@ -221,8 +221,8 @@ function commandEditor(action = 'preheat') {
   }
   attrs.command_bindings = {
     preheat: {setting_id: 1347, value: 1, scenario_routes: [{scenario: 3}]},
-    remote_on: {setting_id: 1341, value: 1, scenario_routes: [1, 10, 11].map(scenario => ({scenario}))},
-    remote_off: {setting_id: 1341, value: 0, scenario_routes: []},
+    preheat_off: {setting_id: 1341, value: 0, scenario_routes: [1, 10, 11].map(scenario => ({scenario}))},
+    cooling_off: {setting_id: 1341, value: 0, scenario_routes: []},
   };
   e._view = 'commands'; e._update();
   e._hass.callWS = async msg => { calls.push(msg); return {response: {verified: true, written: ['4001/3']}}; };
@@ -230,18 +230,18 @@ function commandEditor(action = 'preheat') {
   return {e, calls, data, attrs};
 }
 
-test('command editor groups outputs, conditions and linked CAN; Remote On has no invented slot', () => {
+test('command editor groups outputs, conditions and linked CAN; an off command has no invented slot', () => {
   const {e} = commandEditor();
   const doc = JSON.parse(e.querySelector('#slot-json').value);
   assert.equal(doc.scenarios[0].actions.external_output_on, 1);
   assert.equal(doc.scenarios[0].actions.external_output_off, 7);
   assert.equal(doc.scripts[0].slot, 4);
   assert.match(e.querySelector('#command-preview').textContent, /1341=1; 1347=0; CAN-слот 4/);
-  const remote = commandEditor('remote_on').e;
+  const remote = commandEditor('preheat_off').e;
   const remoteDoc = JSON.parse(remote.querySelector('#slot-json').value);
   assert.deepEqual(remoteDoc.scenarios.map(s => s.index), [1, 10, 11]);
   assert.deepEqual(remoteDoc.scripts, []);
-  assert.match(remote.querySelector('#command-preview').textContent, /1341=0 → пауза 1 с → 1341=1/);
+  assert.match(remote.querySelector('#command-preview').textContent, /Кнопка HA: 1341=0\./);
 });
 
 test('command save pins tracker and all snapshots while telemetry keeps the draft', async () => {
@@ -276,8 +276,8 @@ test('partial command failure and unverified response keep JSON and never claim 
 });
 
 test('add scenario uses a free record and the original command trigger', () => {
-  const {e, attrs} = commandEditor('remote_off');
-  attrs.command_bindings.remote_off.setting_id = 9999;
+  const {e, attrs} = commandEditor('cooling_off');
+  attrs.command_bindings.cooling_off.setting_id = 9999;
   e.querySelector('#add-scenario').listeners.click();
   const doc = JSON.parse(e.querySelector('#slot-json').value);
   assert.equal(doc.scenarios[0].index, 0);

@@ -165,7 +165,8 @@ def test_command_map_shape():
         assert set(spec) >= {"setting_id", "sub_id", "val"}
         assert spec["val"] in (0, 1)
     assert protocol.COMMAND_MAP["lock"]["setting_id"] == 1349
-    assert protocol.COMMAND_MAP["remote_on"]["setting_id"] == protocol.REMOTE_LEVEL_SETTING
+    assert protocol.COMMAND_MAP["preheat_off"]["setting_id"] == protocol.REMOTE_LEVEL_SETTING
+    assert set(protocol.COMMAND_MAP) == {"lock", "unlock", "cooling", "cooling_off", "preheat", "preheat_off", "horn"}
 
 
 def test_explain_can_frame_and_script():

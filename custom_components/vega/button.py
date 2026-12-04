@@ -11,7 +11,9 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import BUTTON_TYPES, DEFAULT_IMEI, DOMAIN
+from homeassistant.helpers import entity_registry as er
+
+from .const import BUTTON_TYPES, DEFAULT_IMEI, DOMAIN, OPTIONAL_BUTTON_TYPES
 from .coordinator import VegaCoordinator
 from .entity import build_device_info
 from .runtime import CommandError
@@ -25,6 +27,7 @@ async def async_setup_entry(
 ) -> None:
     coordinator: VegaCoordinator = hass.data[DOMAIN][entry.entry_id]
     added_keys: set[str] = set()
+    entities: dict[str, VegaButton] = {}
 
     @callback
     def _sync_buttons() -> None:
@@ -41,6 +44,23 @@ async def async_setup_entry(
             to_add.append(
                 VegaButton(coordinator, key, name, action, icon, confirm_key)
             )
+
+        # The optional buttons follow what was read from the tracker. Nothing is decided before
+        # the scenarios and all eight slots are known: a tracker that is not read yet, or was
+        # read in part, keeps what it had.
+        if coordinator.runtime.optional_commands_known:
+            resolution = coordinator.runtime.command_resolution
+            registry = er.async_get(hass)
+            for key, (name, action, icon, confirm_key) in OPTIONAL_BUTTON_TYPES.items():
+                if "setting_id" in resolution[action]:
+                    if key not in entities:
+                        entities[key] = VegaButton(coordinator, key, name, action, icon, confirm_key)
+                        to_add.append(entities[key])
+                    continue
+                entities.pop(key, None)
+                entity_id = registry.async_get_entity_id("button", DOMAIN, f"vega_{coordinator.imei}_{key}")
+                if entity_id:
+                    registry.async_remove(entity_id)
 
         if to_add:
             async_add_entities(to_add)
@@ -109,7 +129,7 @@ class VegaButton(CoordinatorEntity, ButtonEntity):
             "command": self._action,
             "pending": self._pending,
             "blocked": self.coordinator.is_command_blocked(self._action),
-            "script_binding": self.coordinator.runtime.command_bindings[self._action],
+            "script_binding": self.coordinator.runtime.command_bindings.get(self._action),
             "sends": self.coordinator.runtime.command_resolution[self._action],
         }
         reason = self.coordinator.command_block_reason(self._action)
