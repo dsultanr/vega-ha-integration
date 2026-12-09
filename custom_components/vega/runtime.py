@@ -246,6 +246,13 @@ RECORD_COVER_SEC = 300.0
 # With queries going unanswered the shorter limit applies.
 DATA_SILENCE_SEC = 300.0
 POLL_SILENCE_SEC = 60.0
+# A direct session that stops sending bytes keeps two descriptors until the
+# kernel TCP timeout (15-58 min observed). During an outage the tracker
+# reconnects every few seconds, so silent sessions must be reaped before they
+# pile up and exhaust the process fd limit.
+HANDSHAKE_TIMEOUT_SEC = 60.0
+IDLE_TIMEOUT_SEC = DATA_SILENCE_SEC
+REAP_INTERVAL_SEC = 30.0
 POLL_MODE_MISSING, POLL_MODE_ALL, POLL_MODE_OFF = "missing", "all", "off"
 
 # A poll cycle stops after this many unanswered queries in a row: the session is
@@ -443,6 +450,7 @@ class VegaRuntime:
 
         self._server: asyncio.AbstractServer | None = None
         self._poll_task: asyncio.Task | None = None
+        self._reaper_task: asyncio.Task | None = None
         self._update_cb: Callable[[dict], None] | None = None
 
         self._vega_sessions: dict[Any, VegaSession] = {}
@@ -503,6 +511,9 @@ class VegaRuntime:
         self._poll_task = self.hass.async_create_background_task(
             self._poll_loop(), name=f"vega_poll_{self.imei}"
         )
+        self._reaper_task = self.hass.async_create_background_task(
+            self._reap_idle_sessions(), name="vega_idle_reaper"
+        )
         _LOGGER.info(
             "Vega listener bound on 0.0.0.0:%s (proxy_mode=%s direct_control=%s)",
             self.port, self.proxy_mode, self.direct_control,
@@ -522,6 +533,13 @@ class VegaRuntime:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
+        if self._reaper_task:
+            self._reaper_task.cancel()
+            try:
+                await self._reaper_task
+            except asyncio.CancelledError:
+                pass
+            self._reaper_task = None
         if self._server:
             self._server.close()
             # Server.wait_closed() waits for every open connection, and a tracker
@@ -541,6 +559,36 @@ class VegaRuntime:
             except Exception:  # noqa: BLE001
                 pass
             self._server = None
+
+    async def _reap_idle_sessions(self) -> None:
+        """Close direct sessions that stopped sending bytes."""
+        while self._server is not None:
+            await asyncio.sleep(REAP_INTERVAL_SEC)
+            self._reap_once()
+
+    def _reap_once(self) -> int:
+        """Close silent direct sessions once; returns how many were closed."""
+        now = time.time()
+        closed = 0
+        for session in list(self._vega_sessions.values()):
+            timeout = IDLE_TIMEOUT_SEC if session.authenticated else HANDSHAKE_TIMEOUT_SEC
+            if now - session.last_seen <= timeout:
+                continue
+            _LOGGER.warning(
+                "Vega: closing %s session from %s after %ss without data",
+                "idle" if session.authenticated else "unauthenticated",
+                session.peer, timeout,
+            )
+            try:
+                transport = getattr(session.writer, "transport", None)
+                if transport is not None:
+                    transport.abort()
+                else:
+                    session.writer.close()
+                closed += 1
+            except Exception:  # noqa: BLE001
+                pass
+        return closed
 
     # --- snapshot ------------------------------------------------------------
 
