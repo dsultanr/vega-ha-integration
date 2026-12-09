@@ -649,8 +649,35 @@ class VegaRuntime:
         self._writers.add(writer)
         try:
             await self._handle_connection(reader, writer)
+        except asyncio.CancelledError:
+            self._abort_writer(writer)
+            raise
+        except Exception:
+            # A reset during the demux reads escapes _handle_connection. Without
+            # this the writer is discarded from _writers but its socket is never
+            # closed: stop() cannot find it.
+            _LOGGER.warning(
+                "Vega: unhandled connection error from %s; aborting socket",
+                writer.get_extra_info("peername"), exc_info=True,
+            )
+            self._abort_writer(writer)
         finally:
             self._writers.discard(writer)
+
+    @staticmethod
+    def _abort_writer(writer: asyncio.StreamWriter) -> None:
+        """Release a socket immediately, without awaiting the event loop."""
+        transport = getattr(writer, "transport", None)
+        if transport is not None:
+            try:
+                transport.abort()
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _poll_targets(self, session) -> list[int]:
         """Sensors this cycle asks for, by the owner's poll mode."""
