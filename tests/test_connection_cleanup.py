@@ -16,20 +16,20 @@ PACKAGE = "vega_cleanup_tests"
 pkg = types.ModuleType(PACKAGE)
 pkg.__path__ = [str(ROOT / "custom_components" / "vega")]
 sys.modules[PACKAGE] = pkg
-try:
-    import homeassistant.core  # noqa: F401
-except ImportError:
-    for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions"):
-        sys.modules[name] = types.ModuleType(name)
-    sys.modules["homeassistant.core"].HomeAssistant = object
-    sys.modules["homeassistant.exceptions"].HomeAssistantError = type(
-        "HomeAssistantError", (Exception,), {})
-    const = types.ModuleType(PACKAGE + ".const")
-    const.DEFAULT_IMEI = "000000000000000"
-    const.ONLINE_TIMEOUT = 180
-    const.SENSOR_KEY_MAP = {}
-    const.DOWNLINK_EVENT = "vega_downlink"
-    sys.modules[const.__name__] = const
+
+# Always replace homeassistant/const: another test in the same run may leave a
+# stub in sys.modules, which would make the real const.py fail on components.
+for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["homeassistant.core"].HomeAssistant = object
+sys.modules["homeassistant.exceptions"].HomeAssistantError = type(
+    "HomeAssistantError", (Exception,), {})
+const = types.ModuleType(PACKAGE + ".const")
+const.DEFAULT_IMEI = "000000000000000"
+const.ONLINE_TIMEOUT = 180
+const.SENSOR_KEY_MAP = {}
+const.DOWNLINK_EVENT = "vega_downlink"
+sys.modules[const.__name__] = const
 
 runtime_module = importlib.import_module(PACKAGE + ".runtime")
 VegaRuntime = runtime_module.VegaRuntime
