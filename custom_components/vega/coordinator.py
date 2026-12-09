@@ -6,10 +6,9 @@ command safety (block reasons) and pending state, mirroring the evolute UX.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
-from time import monotonic, time
+from time import monotonic
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -25,16 +24,9 @@ from .const import (
     DOMAIN,
     IGNITION_BLOCKED_COMMANDS,
 )
-from .runtime import DATA_SILENCE_SEC, VegaRuntime
+from .runtime import VegaRuntime
 
 _LOGGER = logging.getLogger(__name__)
-
-# A direct session that stops sending bytes keeps two descriptors until the
-# kernel TCP timeout (15-58 min observed). During an outage the tracker
-# reconnects every few seconds, so silent sessions must be reaped before they
-# pile up and exhaust the process fd limit.
-HANDSHAKE_TIMEOUT_SEC = 60.0
-REAP_INTERVAL_SEC = 30.0
 
 
 @dataclass
@@ -54,46 +46,6 @@ class VegaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.device_name = name
         self._pending: dict[str, PendingCommand] = {}
         self._burst_cancels: list[Any] = []
-        create = getattr(hass, "async_create_background_task", None)
-        if create is not None:
-            create(self._reap_idle_sessions(), name="vega_idle_reaper")
-
-    async def _reap_idle_sessions(self) -> None:
-        """Close direct sessions that stopped sending bytes.
-
-        The runtime binds its listener just after this coordinator is built, so
-        wait for it instead of racing the setup. On unload ``runtime.stop()``
-        clears ``_server`` and the loop ends.
-        """
-        for _ in range(60):
-            if self.runtime._server is not None:
-                break
-            await asyncio.sleep(1.0)
-        else:
-            return  # setup failed or the entry was unloaded before the bind
-        while self.runtime._server is not None:
-            await asyncio.sleep(REAP_INTERVAL_SEC)
-            self._reap_once(self.runtime, time())
-
-    @staticmethod
-    def _reap_once(runtime: VegaRuntime, now: float) -> int:
-        """Close silent sessions once; returns how many were closed."""
-        closed = 0
-        for session in list(runtime._vega_sessions.values()):
-            timeout = DATA_SILENCE_SEC if session.authenticated else HANDSHAKE_TIMEOUT_SEC
-            if now - session.last_seen <= timeout:
-                continue
-            _LOGGER.warning(
-                "Vega: closing %s session from %s after %ss without data",
-                "idle" if session.authenticated else "unauthenticated",
-                session.peer, timeout,
-            )
-            try:
-                session.writer.close()
-                closed += 1
-            except Exception:  # noqa: BLE001
-                pass
-        return closed
 
     async def _async_update_data(self) -> dict[str, Any]:
         return self.runtime.snapshot()
