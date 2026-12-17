@@ -460,6 +460,19 @@ class DirectStartSendTests(unittest.IsolatedAsyncioTestCase):
             await self.runtime.async_send_command("trunk_open")
         self.assertEqual(self.log, [])
 
+    async def test_without_the_relay_an_offline_command_is_queued_after_a_check_of_the_saved_script(self):
+        self.runtime._inject_session = None                                   # direct mode, tracker not connected
+        with patch.object(runtime_module, "QUEUE_WAIT_SEC", 0.01):
+            self.assertEqual(await self.runtime.async_send_command("preheat"), {"success": True, "queued": True})
+            self.assertEqual(self.runtime._queued.steps, [["set", 1341, 0, 0], ["set", 1341, 0, 1], ["script", 4]])
+            self.runtime._queued = None
+            self.runtime._can_scripts = [{**s, "raw": "00" * protocol.CAN_SCRIPT_SIZE} if s["slot"] == 4 else s
+                                         for s in self.runtime._can_scripts]
+            with self.assertRaisesRegex(CommandError, "недоступна"):            # a changed saved copy starts nothing
+                await self.runtime.async_send_command("preheat")
+        self.assertIsNone(self.runtime._queued)
+        self.assertEqual(self.log, [])
+
     async def test_a_session_that_cannot_start_scripts_refuses_before_any_write(self):
         del self.session.run_can_script
         with self.assertRaisesRegex(CommandError, "напрямую не запускается"):
