@@ -21,7 +21,7 @@ from typing import Any, Callable
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from . import climate_profile, combine, combine_mirror, protocol, hv_profile, profile_backup, sensor_pull
+from . import climate_profile, command_queue, combine, combine_mirror, protocol, hv_profile, profile_backup, sensor_pull
 from .raw_capture import RawCapture
 from .const import DEFAULT_IMEI, DOWNLINK_EVENT, ONLINE_TIMEOUT, SENSOR_KEY_MAP
 from .hv_battery import HvBatteryTelemetry, INPUTS as HV_INPUTS
@@ -67,6 +67,7 @@ class VegaSession:
         self.pending_requests: dict[int, asyncio.Future] = {}
         self.retried_pin = False
         self.timeouts = 0  # sensor queries the tracker left unanswered
+        self.auth_ok = asyncio.Event()
         self.downlink_cb = None  # optional: called with every frame sent to the tracker
 
     def get_next_req_id(self) -> int:
@@ -258,6 +259,11 @@ POLL_MODE_MISSING, POLL_MODE_ALL, POLL_MODE_OFF = "missing", "all", "off"
 # A poll cycle stops after this many unanswered queries in a row: the session is
 # stalled, and finishing the cycle would spend minutes on a dead connection.
 POLL_SILENT_LIMIT = 3
+# A queued command step: wait this long for the answer, this many sends per session.
+QUEUE_REPLY_SEC = 5.0
+QUEUE_TRIES = 3
+# How long a button press waits for a queued command before it returns as queued.
+QUEUE_WAIT_SEC = 20.0
 # Longest wait for the listener to close when the integration stops.
 STOP_TIMEOUT_SEC = 5.0
 
@@ -428,6 +434,7 @@ class VegaRuntime:
         learned_imei: str = "",
         persist_cb: Callable[[dict], None] | None = None,
         log_downlink: bool = False,
+        command_queue: bool = False,
     ) -> None:
         self.hass = hass
         self.imei = imei
@@ -468,6 +475,7 @@ class VegaRuntime:
         # Outcome of the latest connect to the proxy upstream: None until tried.
         self._upstream_ok: bool | None = None
         self.log_downlink = log_downlink
+        self.command_queue = command_queue  # keep climate starts across reconnects (command_queue.py)
         self._wialon_imei: str = learned_imei or ""
 
         self._sensors: dict[str, Any] = {}  # state_key -> value
@@ -494,6 +502,12 @@ class VegaRuntime:
         self._command_scenarios: list[dict] = []
         self._scenario_write_pending = False
         self._filecap = _FileCapture(hass)  # firmware/file-transfer catcher (proxy path)
+        # Direct mode: the command waiting for the tracker across reconnects (command_queue.py).
+        self._queued: command_queue.QueuedCommand | None = None
+        self._queue_task: asyncio.Task | None = None
+        self._queue_result: asyncio.Future | None = None
+        self._queue_expiry: asyncio.TimerHandle | None = None
+        self._first_asked: dict[int, float] = {}  # sensor id -> when it went in a first packet
 
     @property
     def _auth_pin(self) -> str:
@@ -507,6 +521,7 @@ class VegaRuntime:
 
     async def start(self) -> None:
         self.load_scripts()  # restore slot names/scripts from disk for labels
+        self._load_queued()
         self._server = await asyncio.start_server(self._tracked_connection, "0.0.0.0", self.port)
         self._poll_task = self.hass.async_create_background_task(
             self._poll_loop(), name=f"vega_poll_{self.imei}"
@@ -526,6 +541,10 @@ class VegaRuntime:
         if self._hv_expiry:
             self._hv_expiry.cancel()
             self._hv_expiry = None
+        if self._queue_task:
+            self._queue_task.cancel()  # the plan stays on disk for the next start
+        if self._queue_expiry:
+            self._queue_expiry.cancel()
         if self._poll_task:
             self._poll_task.cancel()
             try:
@@ -623,6 +642,9 @@ class VegaRuntime:
             data["last_online"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(self._last_data))
         if self._poll_ok is not None:
             data["poll_problem"] = not self._poll_ok
+        plan = self._queued
+        data["queued_command"] = (f"{plan.title} ({plan.idx + 1}/{len(plan.steps)})"
+                                  if plan is not None and not plan.done else "нет")
         if self._polled_count is not None:
             data["polled_sensors"] = self._polled_count
         # Present only in proxy mode, once a connect to the upstream was tried.
@@ -1073,12 +1095,24 @@ class VegaRuntime:
         peer = session.peer
         self._vega_sessions[peer] = session
         _LOGGER.info("Vega binary session from %s", peer)
+        first = None
         try:
             await session.send_raw(protocol.build_auth_frame(self._auth_pin))
+            # Behind a mobile whitelist only the first packet of a session gets through. A waiting
+            # command goes right behind AUTH without waiting for its answer; otherwise one sensor
+            # query does. The IMEI query comes last and only while the IMEI is unknown.
+            first = self._queue_send(session)
+            if first is None and self.command_queue and self.poll_mode != POLL_MODE_OFF:
+                sid = min(protocol.SENSOR_DEFS, key=lambda s: max(self._sensor_seen.get(s, 0.0),
+                                                                  self._first_asked.get(s, 0.0)))
+                self._first_asked[sid] = time.time()
+                await session.send_raw(protocol.build_query_sensor_frame(session.get_next_req_id(), sid, 0))
             if not self.imei or self.imei == DEFAULT_IMEI:
                 await session.send_raw(protocol.build_frame(protocol.CMD_GET_DEV_INF, b""))
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Vega: error sending auth to %s: %s", peer, err)
+        if self._queued is not None:
+            self._start_delivery(session, first)
 
         keepalive = asyncio.get_running_loop().create_task(self._keepalive_loop(session))
         buf = bytearray(initial)
@@ -1107,10 +1141,12 @@ class VegaRuntime:
         if cmd == protocol.CMD_AUTORIZATION:
             await session.send_raw(protocol.build_auth_ack_frame(True))
             session.authenticated = True
+            session.auth_ok.set()
         elif cmd == protocol.CMD_AUTORIZATION_ANS:
             status = payload[0] if payload else 0
             if status == 0x01:
                 session.authenticated = True
+                session.auth_ok.set()
                 _LOGGER.info("Vega: tracker %s authorized", session.peer)
             elif not session.retried_pin:
                 session.retried_pin = True
@@ -1151,6 +1187,245 @@ class VegaRuntime:
                 req_id = struct.unpack("<I", payload[:4])[0]
                 ans = struct.pack("<IB", req_id, 0x01)
                 await session.send_raw(protocol.build_frame(protocol.CMD_GET_FILE_ANS, ans))
+
+    # --- queued direct command (see command_queue.py) ------------------------
+
+    def _queued_path(self) -> str:
+        return self.hass.config.path("vega", f"queued_command_{self.imei}.json")
+
+    def _load_queued(self) -> None:
+        try:
+            with open(self._queued_path(), encoding="utf-8") as f:
+                self._queued = command_queue.QueuedCommand.from_dict(json.load(f))
+        except FileNotFoundError:
+            return
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Vega: saved queued command is unusable, dropped: %s", err)
+            return
+        _LOGGER.info("Vega: «%s» still waits for the tracker (step %d of %d)",
+                     self._queued.title, self._queued.idx + 1, len(self._queued.steps))
+        self._arm_expiry()
+
+    async def _save_queued(self) -> None:
+        path = self._queued_path()
+        data = self._queued.to_dict() if self._queued is not None else None
+
+        def write():
+            if data is None:
+                if os.path.exists(path):
+                    os.remove(path)
+                return
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(path + ".tmp", path)
+
+        try:
+            await self.hass.async_add_executor_job(write)
+        except OSError as err:
+            _LOGGER.warning("Vega: could not save the queued command: %s", err)
+
+    async def _replace_queued(self, plan, error: str | None) -> None:
+        """End the current plan (error None = delivered) and keep `plan` (a rollback or None)."""
+        if error:
+            _LOGGER.warning("Vega: %s", error)
+        result = self._queue_result
+        if result is not None and not result.done():
+            result.set_result(error)
+        self._queue_result = None
+        self._queued = plan
+        self._arm_expiry()
+        await self._save_queued()
+        self._publish()
+
+    def _arm_expiry(self) -> None:
+        """The deadline is kept by a timer, not only at the next connection."""
+        if self._queue_expiry is not None:
+            self._queue_expiry.cancel()
+            self._queue_expiry = None
+        plan = self._queued
+        if plan is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._queue_expiry = loop.call_later(max(0.0, plan.deadline - time.time()),
+                                             lambda: loop.create_task(self._expire_queued(plan)))
+
+    async def _expire_queued(self, plan) -> None:
+        if self._queued is not plan or plan.done:
+            return
+        if self._queue_task is not None:
+            self._queue_task.cancel()
+        await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена за "
+                                   f"{command_queue.QUEUE_TTL_SEC // 60} мин (шаг {plan.idx + 1} из {len(plan.steps)})")
+        self._resume_delivery()
+
+    def _resume_delivery(self) -> None:
+        session = self._active_vega_session()
+        if self._queued is not None and session is not None:
+            self._start_delivery(session)
+
+    async def async_cancel_queued(self) -> None:
+        """The owner cancels the waiting command; a raised 1341 is still lowered."""
+        plan = self._queued
+        if plan is None or plan.done:
+            raise CommandError("Команд в очереди нет")
+        if self._queue_task is not None:
+            self._queue_task.cancel()
+        await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» отменена")
+        self._resume_delivery()
+
+    def _queue_refusal(self, plan) -> str | None:
+        """Why the due step must not go out; checked before every step, not only at the press."""
+        if plan.unknown:
+            return (f"Команда «{plan.title}»: неизвестно, запустил ли трекер скрипт (ответ не пришёл). "
+                    f"Повторно не отправляю: скрипт сработал бы дважды")
+        if plan.idx == 0 and self._sensors.get("ignition"):
+            # Only before the plan starts: 1341 = 1 itself switches the ignition on.
+            return f"Команда «{plan.title}» не отправлена: зажигание включено"
+        return None
+
+    def _queue_send(self, session) -> asyncio.Future | None:
+        """Write the due step of the waiting command; the future gets its answer."""
+        plan = self._queued
+        now = time.time()
+        if (plan is None or plan.done or not self.direct_control
+                or now < plan.not_before or now >= plan.deadline or self._queue_refusal(plan)):
+            return None
+        fut = session.pending_requests.get(plan.req)
+        if fut is None or fut.done():
+            fut = asyncio.get_running_loop().create_future()
+            session.pending_requests[plan.req] = fut
+        frame = plan.frame()
+        if session.downlink_cb is not None:
+            session.downlink_cb(frame)
+        session.writer.write(frame)
+        if session.authenticated:
+            plan.mark_sent()
+        _LOGGER.info("Vega: «%s» step %d of %d sent to %s (req %d)",
+                     plan.title, plan.idx + 1, len(plan.steps), session.peer, plan.req)
+        return fut
+
+    def _start_delivery(self, session, fut: asyncio.Future | None = None) -> None:
+        if self._queue_task is not None:
+            self._queue_task.cancel()  # the older session is stalled or gone
+        self._queue_task = asyncio.get_running_loop().create_task(self._run_queued(session, fut))
+
+    async def _run_queued(self, session, fut: asyncio.Future | None = None) -> None:
+        """Deliver what this session can; the rest waits for the next connection."""
+        try:
+            while (plan := self._queued) is not None:
+                if time.time() >= plan.deadline:
+                    _LOGGER.warning("Vega: «%s» not delivered in %d min (step %d of %d), dropped",
+                                    plan.title, command_queue.QUEUE_TTL_SEC // 60, plan.idx + 1, len(plan.steps))
+                    await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена за "
+                                               f"{command_queue.QUEUE_TTL_SEC // 60} мин")
+                    fut = None
+                    continue
+                if time.time() < plan.not_before:
+                    await asyncio.sleep(plan.not_before - time.time())
+                    continue
+                refusal = self._queue_refusal(plan)
+                if refusal:
+                    await self._replace_queued(plan.give_up(), refusal)
+                    fut = None
+                    continue
+                if fut is None:
+                    fut = self._queue_send(session)
+                if fut is None:
+                    return
+                if plan.sent:
+                    await self._save_queued()  # a step that may have run is never sent blind again
+                answer = await self._await_step(session, plan, fut)
+                fut = None
+                if self._queued is not plan:  # replaced by a newer press meanwhile
+                    continue
+                if answer is None:
+                    if plan.unknown:
+                        continue  # the script may have run: the plan fails now, not at the next connection
+                    _LOGGER.info("Vega: no answer to «%s» step %d of %d, waiting for the next connection",
+                                 plan.title, plan.idx + 1, len(plan.steps))
+                    return
+                if not plan.accepted(answer):
+                    await self._replace_queued(plan.give_up(), f"Команда «{plan.title}»: трекер отклонил шаг "
+                                               f"{plan.idx + 1}: {answer.get('subcmd')} {answer.get('result_code')}")
+                    continue
+                plan.advance()
+                if plan.done:
+                    _LOGGER.info("Vega: «%s» delivered", plan.title)
+                    await self._replace_queued(None, None)
+                else:
+                    await self._save_queued()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Vega: queued command delivery on %s stopped: %s", session.peer, err)
+
+    async def _await_step(self, session, plan, fut: asyncio.Future) -> dict | None:
+        req = plan.req
+        try:
+            if not session.authenticated and not fut.done():
+                try:
+                    await asyncio.wait_for(session.auth_ok.wait(), QUEUE_REPLY_SEC * 2)
+                except asyncio.TimeoutError:
+                    return None
+                plan.mark_sent()  # the PIN was accepted: the step from the first packet may have run
+                await self._save_queued()
+                if not fut.done() and not plan.is_script:
+                    # A write from the first packet may have been dropped: send it again. Writing the
+                    # same level of 1341 twice changes nothing. A script is never sent twice.
+                    self._queue_send(session)
+            for attempt in range(1 if plan.is_script else QUEUE_TRIES):
+                if attempt:
+                    self._queue_send(session)
+                try:
+                    return await asyncio.wait_for(asyncio.shield(fut), QUEUE_REPLY_SEC)
+                except asyncio.TimeoutError:
+                    continue
+            return None
+        finally:
+            session.pending_requests.pop(req, None)
+
+    async def _queue_command(self, action: str, title: str, steps: list[list]) -> dict:
+        """Direct mode: keep the command until the tracker takes it, up to QUEUE_TTL_SEC."""
+        old = self._queued
+        if old is not None and old.idx > 0 and time.time() < old.deadline:
+            raise CommandError(f"Команда «{title}»: предыдущая команда «{old.title}» ещё доставляется")
+        # A pending rollback is replaced safely: every queued plan starts with 1341 = 0.
+        if self._queue_result is not None and not self._queue_result.done():
+            self._queue_result.set_result(f"Команда «{old.title}» заменена командой «{title}»")
+        if self._queue_task is not None:
+            self._queue_task.cancel()
+        self._queued = command_queue.QueuedCommand(action, title, steps, after=old.seq if old else -1)
+        self._queue_result = result = asyncio.get_running_loop().create_future()
+        self._arm_expiry()
+        await self._save_queued()
+        self._publish()
+        session = self._active_vega_session()
+        if session is not None:
+            self._start_delivery(session)
+        try:
+            error = await asyncio.wait_for(asyncio.shield(result), QUEUE_WAIT_SEC)
+        except asyncio.TimeoutError:
+            _LOGGER.info("Vega: «%s» waits for the tracker, up to %d min", title, command_queue.QUEUE_TTL_SEC // 60)
+            return {"success": True, "queued": True}
+        if error:
+            raise CommandError(error)
+        return {"success": True, "action": action}
+
+    async def _check_direct_script(self, session, action: str, slot: int, title: str) -> None:
+        """Only a reference script is started. A stalled session does not answer the read,
+        then the copy read from the tracker last time decides."""
+        script = self._script_raws().get(slot)
+        if session is not None:
+            try:
+                script = await self._read_setting(session, 5502, slot, protocol.CAN_SCRIPT_SIZE)
+            except CommandError as err:
+                _LOGGER.info("Vega: slot %s not read (%s), checking the saved copy", slot, err)
+        if script not in protocol.DIRECT_SCRIPT_REFERENCES[action]:
+            raise CommandError(f"Команда «{title}» недоступна: скрипт слота {slot} в трекере изменился, прочитайте настройки из трекера")
 
     # --- proxy / onboarding (MITM relay + learn PIN/IMEI) --------------------
 
@@ -2668,7 +2943,11 @@ class VegaRuntime:
         # Prefer the proxy injection session (commands ride the cloud-authed relay);
         # otherwise use a locally-terminated authenticated session.
         session = self._inject_session or self._active_vega_session()
-        if session is None:
+        # With the "Command queue" option and without the cloud relay a climate start or Remote
+        # On/Off is queued and survives reconnects (command_queue.py). Locks, the trunk and the
+        # horn are never queued: they go out now or not at all.
+        queued = self.command_queue and self._inject_session is None and not self.proxy_mode
+        if session is None and not queued:
             raise CommandError("Vehicle is offline (no active Vega session)")
 
         # The number to write comes from this tracker's scenarios, never from the table alone:
@@ -2679,9 +2958,17 @@ class VegaRuntime:
         chosen = protocol.resolve_commands(self._command_scenarios, self._script_raws())[action]
         if "error" in chosen:
             raise CommandError(f"Команда «{title}» недоступна: {chosen['error']}")
-        if chosen.get("source") == "direct" and "slot" in chosen:
+        direct = chosen.get("source") == "direct" and "slot" in chosen
+        if session is None and not (direct or {**spec, **chosen}.get("setting_id") == protocol.REMOTE_LEVEL_SETTING):
+            raise CommandError("Vehicle is offline (no active Vega session)")
+        if direct:
+            if queued:
+                await self._check_direct_script(session, action, chosen["slot"], title)
+                return await self._queue_command(action, title, command_queue.direct_steps(chosen["slot"]))
             return await self._direct_start(session, action, chosen["slot"])
         spec = {**spec, **chosen}
+        if queued and spec["setting_id"] == protocol.REMOTE_LEVEL_SETTING:
+            return await self._queue_command(action, title, command_queue.remote_steps(spec["val"]))
         sid, sub, val = spec["setting_id"], spec["sub_id"], bytes([spec["val"]])
         # The car reacts to a 0->1 edge, not a level. If 1341 is already armed the
         # command is accepted (res=0) yet silently ignored, so pre-clear it.

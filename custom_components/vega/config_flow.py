@@ -27,6 +27,8 @@ from .const import (
     CONF_UPSTREAM_PORT,
     CONF_LOG_DOWNLINK,
     DEFAULT_LOG_DOWNLINK,
+    CONF_COMMAND_QUEUE,
+    DEFAULT_COMMAND_QUEUE,
     DEFAULT_IMEI,
     DEFAULT_PIN,
     DEFAULT_PIN2,
@@ -123,6 +125,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     description={"suggested_value": current.get(CONF_COMBINE_UPSTREAM, "")},
                 ): str,
                 vol.Optional(CONF_LOG_DOWNLINK, default=current.get(CONF_LOG_DOWNLINK, DEFAULT_LOG_DOWNLINK)): bool,
+                vol.Optional(CONF_COMMAND_QUEUE, default=current.get(CONF_COMMAND_QUEUE, DEFAULT_COMMAND_QUEUE)): bool,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

@@ -39,6 +39,8 @@ from .const import (
     CONF_UPSTREAM_PORT,
     CONF_LOG_DOWNLINK,
     DEFAULT_LOG_DOWNLINK,
+    CONF_COMMAND_QUEUE,
+    DEFAULT_COMMAND_QUEUE,
     DEFAULT_DIRECT_CONTROL,
     DEFAULT_IMEI,
     DEFAULT_PIN,
@@ -203,6 +205,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         learned_imei=_opt(entry, CONF_LEARNED_IMEI, ""),
         persist_cb=_persist,
         log_downlink=bool(_opt(entry, CONF_LOG_DOWNLINK, DEFAULT_LOG_DOWNLINK)),
+        command_queue=bool(_opt(entry, CONF_COMMAND_QUEUE, DEFAULT_COMMAND_QUEUE)),
     )
 
     coordinator = VegaCoordinator(hass, runtime, imei, entry.title or f"Vega {imei}")
@@ -419,6 +422,7 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     runtime.proxy_mode = bool(_opt(entry, CONF_PROXY_MODE, DEFAULT_PROXY_MODE))
     runtime.poll_interval = int(_opt(entry, CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
     runtime.log_downlink = bool(_opt(entry, CONF_LOG_DOWNLINK, DEFAULT_LOG_DOWNLINK))
+    runtime.command_queue = bool(_opt(entry, CONF_COMMAND_QUEUE, DEFAULT_COMMAND_QUEUE))
     # Read before every connect to that server, so no listener restart is needed.
     runtime.poll_mode = _poll_mode(entry)
     new_combine_upstream = _combine_upstream(entry)
