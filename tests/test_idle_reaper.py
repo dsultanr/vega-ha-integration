@@ -18,6 +18,7 @@ pkg = types.ModuleType(PACKAGE)
 pkg.__path__ = [str(ROOT / "custom_components" / "vega")]
 sys.modules[PACKAGE] = pkg
 
+_ha_before = {name: sys.modules.get(name) for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions")}
 for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions"):
     sys.modules[name] = types.ModuleType(name)
 sys.modules["homeassistant.core"].HomeAssistant = object
@@ -34,6 +35,12 @@ const.DOWNLINK_EVENT = "vega_downlink"
 sys.modules[const.__name__] = const
 
 runtime_module = importlib.import_module(PACKAGE + ".runtime")
+# Put back what was there: with Home Assistant installed, later tests of the run need the real modules.
+for name, module in _ha_before.items():
+    if module is None:
+        sys.modules.pop(name, None)
+    else:
+        sys.modules[name] = module
 VegaRuntime = runtime_module.VegaRuntime
 
 

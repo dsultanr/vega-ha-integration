@@ -19,6 +19,7 @@ sys.modules[PACKAGE] = pkg
 
 # Always replace homeassistant/const: another test in the same run may leave a
 # stub in sys.modules, which would make the real const.py fail on components.
+_ha_before = {name: sys.modules.get(name) for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions")}
 for name in ("homeassistant", "homeassistant.core", "homeassistant.exceptions"):
     sys.modules[name] = types.ModuleType(name)
 sys.modules["homeassistant.core"].HomeAssistant = object
@@ -33,6 +34,12 @@ sys.modules[const.__name__] = const
 
 protocol = importlib.import_module(PACKAGE + ".protocol")
 runtime_module = importlib.import_module(PACKAGE + ".runtime")
+# Put back what was there: with Home Assistant installed, later tests of the run need the real modules.
+for name, module in _ha_before.items():
+    if module is None:
+        sys.modules.pop(name, None)
+    else:
+        sys.modules[name] = module
 
 IMEI = "860000000000001"
 
