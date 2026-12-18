@@ -23,6 +23,8 @@ pkg = types.ModuleType(PACKAGE)
 pkg.__path__ = [str(ROOT / "custom_components" / "vega")]
 sys.modules[PACKAGE] = pkg
 try:
+    if "homeassistant" in sys.modules and not hasattr(sys.modules["homeassistant"], "__path__"):
+        raise ImportError("a stub left by another test of the same run, not Home Assistant")
     import homeassistant.core  # noqa: F401
 except ImportError:
     # Stdlib-only checkout: shim the few HA types runtime.py needs at import.

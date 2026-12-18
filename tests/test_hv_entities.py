@@ -4,6 +4,16 @@ import sys
 from types import SimpleNamespace
 import unittest
 
+# Needs Home Assistant itself: skipped, not failed, where it is not installed. A module named
+# homeassistant without __path__ is a stub another test of the same run left behind.
+try:
+    if "homeassistant" in sys.modules and not hasattr(sys.modules["homeassistant"], "__path__"):
+        raise ImportError("stub")
+    import homeassistant.components.sensor  # noqa: F401
+    import voluptuous  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("Home Assistant is not installed")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from custom_components.vega.const import SENSOR_TYPES
 from custom_components.vega.sensor import VegaSensor
