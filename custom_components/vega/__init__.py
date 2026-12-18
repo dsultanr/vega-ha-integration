@@ -415,7 +415,13 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     runtime = coordinator.runtime
 
     # Update runtime flags dynamically without dropping live socket
-    runtime.direct_control = bool(_opt(entry, CONF_DIRECT_CONTROL, DEFAULT_DIRECT_CONTROL))
+    was_direct = runtime.direct_control
+    runtime.direct_control = bool(_opt(entry, CONF_DIRECT_CONTROL, _opt(entry, CONF_COMMANDS_ENABLED, DEFAULT_DIRECT_CONTROL)))
+    if runtime.direct_control and not was_direct:
+        # Switched on from Configure: learn which setting runs which script, as the switch does.
+        hass.async_create_task(runtime.async_prime_command_scenarios())
+    runtime.pin = str(_opt(entry, CONF_PIN, DEFAULT_PIN))
+    runtime.pin2 = str(_opt(entry, CONF_PIN2, DEFAULT_PIN2))
     runtime.proxy_mode = bool(_opt(entry, CONF_PROXY_MODE, DEFAULT_PROXY_MODE))
     runtime.poll_interval = int(_opt(entry, CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
     runtime.log_downlink = bool(_opt(entry, CONF_LOG_DOWNLINK, DEFAULT_LOG_DOWNLINK))
@@ -435,6 +441,8 @@ async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if new_port != runtime.port or new_upstream != runtime.upstream:
         await hass.config_entries.async_reload(entry.entry_id)
         return
+    runtime._publish()
+    coordinator.async_update_listeners()  # the switches on the device page follow Configure
 
     runtime._publish()
     coordinator.async_update_listeners()
