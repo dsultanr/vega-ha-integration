@@ -12,8 +12,10 @@ The tracker does not remember request numbers (rc41.56 only copies the number
 into the answer), so a step that may have run is never sent blind again:
 - a write of 1341 sets a level, and writing the same level again changes
   nothing, so it is repeated until answered;
-- a script that may have started (sent on a session whose PIN was accepted)
-  is never sent again. With no answer the plan fails, and 1341 is lowered.
+- a script that may have started is never sent again. A step counts as sent
+  once it is written to the socket: the tracker reads AUTH and the command in
+  order, so a script behind AUTH may run even when the AUTH answer is lost.
+  With no answer the plan fails, and 1341 is lowered.
 """
 from __future__ import annotations
 
@@ -22,6 +24,8 @@ import time
 from . import protocol
 
 QUEUE_TTL_SEC = 5 * 60
+# A rollback (1341 = 0) waits much longer: until it goes out, 1341 may stay up.
+ROLLBACK_TTL_SEC = 24 * 60 * 60
 # Step request numbers live above the per-session counters (they start at 1000),
 # so a number kept from an earlier session never meets a poll query.
 REQ_BASE = 0x40000000
@@ -43,7 +47,7 @@ class QueuedCommand:
     """Steps, the one in progress, its request number and the deadline. Saved as JSON."""
 
     def __init__(self, action: str, title: str, steps: list[list], *,
-                 now: float | None = None, after: int = -1) -> None:
+                 now: float | None = None, after: int | None = None, rollback: bool = False) -> None:
         now = time.time() if now is None else now
         self.action = action
         self.title = title
@@ -51,13 +55,16 @@ class QueuedCommand:
         self.idx = 0
         # Numbers grow from one command to the next: the millisecond clock, and never below
         # the number of the plan this one replaces.
-        self.seq = max(int(now * 1000) % SEQ_WRAP, after % SEQ_WRAP)
+        self.seq = int(now * 1000) % SEQ_WRAP
+        if after is not None:
+            self.seq = max(self.seq, after % SEQ_WRAP)
         self.req: int | None = None
         self.request_id()
-        self.deadline = now + QUEUE_TTL_SEC
+        self.rollback = rollback
+        self.deadline = now + (ROLLBACK_TTL_SEC if rollback else QUEUE_TTL_SEC)
         self.not_before = 0.0
         self.raised = False  # 1341 = 1 may have been written and the script has not run
-        self.sent = False    # the current step went out on a session whose PIN was accepted
+        self.sent = False    # the current step was written to a socket: it may have run
 
     def to_dict(self) -> dict:
         return dict(vars(self))
@@ -96,7 +103,7 @@ class QueuedCommand:
         return protocol.build_set_setting_frame(self.request_id(), setting_id, sub_id, bytes([val]))
 
     def mark_sent(self) -> None:
-        """The step reached a session whose PIN was accepted: it may have run."""
+        """The step was written to the socket: it may have run, even if the AUTH answer is lost."""
         self.sent = True
         if self.steps[self.idx] == ["set", REMOTE, 0, 1]:
             self.raised = True
@@ -129,4 +136,4 @@ class QueuedCommand:
         if not self.raised:
             return None
         return QueuedCommand(self.action, f"{self.title}: откат 1341", [["set", REMOTE, 0, 0]],
-                             now=now, after=self.seq)
+                             now=now, after=self.seq, rollback=True)

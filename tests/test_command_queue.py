@@ -121,6 +121,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(_req(plan.frame()[3:]), first)  # a retry of a write repeats the number
         same_second = QueuedCommand("remote_on", "Remote", command_queue.remote_steps(1), now=1000, after=plan.seq)
         self.assertGreater(same_second.req, first)       # two plans in one second never share a number
+        later = QueuedCommand("remote_on", "Remote", command_queue.remote_steps(1), now=1001)
+        self.assertNotEqual(later.req, first)            # a plan with no predecessor takes the clock
 
     def test_remote_on_is_preceded_by_off(self):
         self.assertEqual(command_queue.remote_steps(1), [["set", REMOTE, 0, 0], ["set", REMOTE, 0, 1]])
@@ -140,6 +142,8 @@ class PlanTests(unittest.TestCase):
         plan.mark_sent()                                 # 1341 = 1 went out, the answer is lost
         rollback = plan.give_up(now=1001)
         self.assertEqual(rollback.steps, [["set", REMOTE, 0, 0]])
+        self.assertTrue(rollback.rollback)
+        self.assertEqual(rollback.deadline, 1001 + command_queue.ROLLBACK_TTL_SEC)  # outlives the 5 minutes
         self.assertGreater(rollback.req, plan.req)
         plan.advance(now=1002)
         self.assertEqual(plan.not_before, 1002 + protocol.DIRECT_SCRIPT_PAUSE)
@@ -236,6 +240,49 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         reader.feed(b"")
         await task
 
+    async def test_script_behind_an_unanswered_auth_is_not_sent_again(self):
+        plan = _at_script(await self._queue(command_queue.direct_steps(4), "preheat"))
+        reader, writer, task = await self._connect()     # no answer to AUTH at all
+        await asyncio.sleep(0.2)
+        self.assertEqual(len([p for p in self._writes(writer) if p[4] == protocol.SUBCMD_RUN_CAN_SCRIPT]), 1)
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        reader.feed(b"")
+        await task
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.05)
+        self.assertFalse([p for p in self._writes(writer) if p[4] == protocol.SUBCMD_RUN_CAN_SCRIPT])
+        reader.feed(b"")
+        await task
+
+    async def test_1341_1_behind_an_unanswered_auth_is_lowered_on_expiry(self):
+        plan = await self._queue(command_queue.direct_steps(4), "preheat")
+        plan.advance()
+        plan.not_before = 0
+        reader, writer, task = await self._connect()     # 1341 = 1 rides behind AUTH, no answer to either
+        await asyncio.sleep(0.2)
+        self.assertTrue(plan.raised)
+        plan.deadline = time.time() + 0.05
+        self.rt._arm_expiry()
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        reader.feed(b"")
+        await task
+
+    async def test_rollback_goes_out_with_the_ignition_on(self):
+        self.rt._sensors["ignition"] = True
+        plan = await self._queue(command_queue.direct_steps(4), "preheat")
+        self.rt._queued = plan.give_up() or QueuedCommand("preheat", "откат", [["set", REMOTE, 0, 0]], rollback=True)
+        rollback = self.rt._queued
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.01)
+        reader.feed(_answer(rollback.req))
+        await asyncio.sleep(0.02)
+        self.assertIsNone(self.rt._queued)
+        reader.feed(b"")
+        await task
+
     async def test_unanswered_write_waits_for_the_next_connection_and_a_restart(self):
         plan = await self._queue(command_queue.remote_steps(0))
         req = plan.req
@@ -306,12 +353,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_is_visible_and_lowers_a_raised_output(self):
         plan = await self._queue(command_queue.direct_steps(4), "preheat")
         self.assertEqual(self.rt.snapshot()["queued_command"], "Cmd (1/3)")
+        self.assertTrue(self.rt.snapshot()["queued_command_active"])
         plan.advance()
         plan.mark_sent()
         await self.rt.async_cancel_queued()
         self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
         await self.rt.async_cancel_queued()              # the rollback itself can be cancelled too
-        self.assertEqual(self.rt.snapshot()["queued_command"], "нет")
+        self.assertFalse(self.rt.snapshot()["queued_command_active"])
         with self.assertRaises(runtime_module.CommandError):
             await self.rt.async_cancel_queued()
 

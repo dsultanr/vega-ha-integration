@@ -91,7 +91,7 @@ class VegaCancelQueuedButton(CoordinatorEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return (self.coordinator.data or {}).get("queued_command", "нет") != "нет"
+        return bool((self.coordinator.data or {}).get("queued_command_active"))
 
     async def async_press(self) -> None:
         try:

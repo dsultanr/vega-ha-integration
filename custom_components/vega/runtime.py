@@ -643,8 +643,9 @@ class VegaRuntime:
         if self._poll_ok is not None:
             data["poll_problem"] = not self._poll_ok
         plan = self._queued
+        data["queued_command_active"] = plan is not None and not plan.done
         data["queued_command"] = (f"{plan.title} ({plan.idx + 1}/{len(plan.steps)})"
-                                  if plan is not None and not plan.done else "нет")
+                                  if data["queued_command_active"] else "нет")
         if self._polled_count is not None:
             data["polled_sensors"] = self._polled_count
         # Present only in proxy mode, once a connect to the upstream was tried.
@@ -1258,8 +1259,8 @@ class VegaRuntime:
             return
         if self._queue_task is not None:
             self._queue_task.cancel()
-        await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена за "
-                                   f"{command_queue.QUEUE_TTL_SEC // 60} мин (шаг {plan.idx + 1} из {len(plan.steps)})")
+        await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена в срок "
+                                   f"(шаг {plan.idx + 1} из {len(plan.steps)})")
         self._resume_delivery()
 
     def _resume_delivery(self) -> None:
@@ -1282,8 +1283,8 @@ class VegaRuntime:
         if plan.unknown:
             return (f"Команда «{plan.title}»: неизвестно, запустил ли трекер скрипт (ответ не пришёл). "
                     f"Повторно не отправляю: скрипт сработал бы дважды")
-        if plan.idx == 0 and self._sensors.get("ignition"):
-            # Only before the plan starts: 1341 = 1 itself switches the ignition on.
+        if plan.idx == 0 and not plan.rollback and self._sensors.get("ignition"):
+            # Only before the plan starts: 1341 = 1 itself switches the ignition on, and a rollback must go out.
             return f"Команда «{plan.title}» не отправлена: зажигание включено"
         return None
 
@@ -1302,8 +1303,7 @@ class VegaRuntime:
         if session.downlink_cb is not None:
             session.downlink_cb(frame)
         session.writer.write(frame)
-        if session.authenticated:
-            plan.mark_sent()
+        plan.mark_sent()  # behind AUTH it may run even if the AUTH answer never reaches us
         _LOGGER.info("Vega: «%s» step %d of %d sent to %s (req %d)",
                      plan.title, plan.idx + 1, len(plan.steps), session.peer, plan.req)
         return fut
@@ -1318,10 +1318,9 @@ class VegaRuntime:
         try:
             while (plan := self._queued) is not None:
                 if time.time() >= plan.deadline:
-                    _LOGGER.warning("Vega: «%s» not delivered in %d min (step %d of %d), dropped",
-                                    plan.title, command_queue.QUEUE_TTL_SEC // 60, plan.idx + 1, len(plan.steps))
-                    await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена за "
-                                               f"{command_queue.QUEUE_TTL_SEC // 60} мин")
+                    _LOGGER.warning("Vega: «%s» not delivered in time (step %d of %d), dropped",
+                                    plan.title, plan.idx + 1, len(plan.steps))
+                    await self._replace_queued(plan.give_up(), f"Команда «{plan.title}» не доставлена в срок")
                     fut = None
                     continue
                 if time.time() < plan.not_before:
@@ -1371,8 +1370,6 @@ class VegaRuntime:
                     await asyncio.wait_for(session.auth_ok.wait(), QUEUE_REPLY_SEC * 2)
                 except asyncio.TimeoutError:
                     return None
-                plan.mark_sent()  # the PIN was accepted: the step from the first packet may have run
-                await self._save_queued()
                 if not fut.done() and not plan.is_script:
                     # A write from the first packet may have been dropped: send it again. Writing the
                     # same level of 1341 twice changes nothing. A script is never sent twice.
@@ -1398,7 +1395,7 @@ class VegaRuntime:
             self._queue_result.set_result(f"Команда «{old.title}» заменена командой «{title}»")
         if self._queue_task is not None:
             self._queue_task.cancel()
-        self._queued = command_queue.QueuedCommand(action, title, steps, after=old.seq if old else -1)
+        self._queued = command_queue.QueuedCommand(action, title, steps, after=old.seq if old else None)
         self._queue_result = result = asyncio.get_running_loop().create_future()
         self._arm_expiry()
         await self._save_queued()
