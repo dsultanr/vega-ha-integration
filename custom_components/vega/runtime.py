@@ -494,6 +494,7 @@ class VegaRuntime:
         self._command_scenarios: list[dict] = []
         self._scenario_write_pending = False
         self._filecap = _FileCapture(hass)  # firmware/file-transfer catcher (proxy path)
+        self._sensor_silent: dict[int, float] = {}  # sensor id -> when a poll query went unanswered
 
     @property
     def _auth_pin(self) -> str:
@@ -755,6 +756,9 @@ class VegaRuntime:
         replied = 0
         silent = 0
         targets = self._poll_targets(session)
+        # A sensor left unanswered goes to the end of the queue: POLL_SILENT_LIMIT of them
+        # at the head would end every cycle before the others are asked.
+        targets.sort(key=lambda sid: self._sensor_silent.get(sid, 0.0))
         for sid in targets:
             before = getattr(session, "timeouts", 0)
             try:
@@ -765,12 +769,15 @@ class VegaRuntime:
                 _LOGGER.debug("Vega poll: sensor %s query failed: %s", sid, err)
                 sensor = None
                 silent += 1
+                self._sensor_silent[sid] = time.time()
             else:
                 if getattr(session, "timeouts", 0) != before:
                     silent += 1
+                    self._sensor_silent[sid] = time.time()
                 else:
                     silent = 0
                     replied += 1
+                    self._sensor_silent.pop(sid, None)
             if sensor is not None:
                 self._ingest_sensor(sensor)
                 changed = True
