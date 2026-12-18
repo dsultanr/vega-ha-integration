@@ -460,8 +460,13 @@ class DirectStartSendTests(unittest.IsolatedAsyncioTestCase):
             await self.runtime.async_send_command("trunk_open")
         self.assertEqual(self.log, [])
 
-    async def test_without_the_relay_an_offline_command_is_queued_after_a_check_of_the_saved_script(self):
+    async def test_with_the_queue_option_an_offline_climate_start_is_queued_after_a_check_of_the_saved_script(self):
         self.runtime._inject_session = None                                   # direct mode, tracker not connected
+        with self.assertRaisesRegex(CommandError, "offline"):                 # the option is off by default
+            await self.runtime.async_send_command("preheat")
+        self.runtime.command_queue = True
+        with self.assertRaisesRegex(CommandError, "offline"):                 # a lock is never queued
+            await self.runtime.async_send_command("lock")
         with patch.object(runtime_module, "QUEUE_WAIT_SEC", 0.01):
             self.assertEqual(await self.runtime.async_send_command("preheat"), {"success": True, "queued": True})
             self.assertEqual(self.runtime._queued.steps, [["set", 1341, 0, 0], ["set", 1341, 0, 1], ["script", 4]])

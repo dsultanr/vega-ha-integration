@@ -1,4 +1,4 @@
-"""Queued direct commands, first-packet delivery, the IMEI guard and the poll order.
+"""The command queue: first-packet delivery, no blind repeat of a script, the 1341 rollback.
 
 Run with: python3 -B -m unittest discover -s tests -p 'test_command_queue.py'
 No test opens a socket. IMEIs are made up.
@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -40,8 +41,8 @@ runtime_module = importlib.import_module(PACKAGE + ".runtime")
 QueuedCommand = command_queue.QueuedCommand
 
 IMEI = "860000000000001"
-OTHER_IMEI = "860000000000002"
 REMOTE = protocol.REMOTE_LEVEL_SETTING
+QUERY_SENSOR = 0x03  # the subcommand byte of a sensor query
 
 
 class _Transport:
@@ -96,7 +97,8 @@ def _runtime(tmp):
     hass = types.SimpleNamespace(
         config=types.SimpleNamespace(path=lambda *p: str(Path(tmp, *p))),
         async_add_executor_job=executor)
-    rt = runtime_module.VegaRuntime(hass, IMEI, 21443, "0000", "0000", 30, direct_control=True)
+    rt = runtime_module.VegaRuntime(hass, IMEI, 21443, "0000", "0000", 30, direct_control=True,
+                                    command_queue=True)
     return rt
 
 
@@ -104,7 +106,7 @@ def _req(payload):
     return struct.unpack("<I", payload[:4])[0]
 
 
-def _answer(req, subcmd=0x02, code=0):
+def _answer(req, subcmd=0x01, code=0):
     return protocol.build_frame(protocol.CMD_COMMAND_ANS, struct.pack("<IBB", req, subcmd, code))
 
 
@@ -112,33 +114,38 @@ AUTH_OK = protocol.build_frame(protocol.CMD_AUTORIZATION_ANS, b"\x01")
 
 
 class PlanTests(unittest.TestCase):
-    def test_request_number_is_kept_until_the_step_is_accepted(self):
-        plan = QueuedCommand("lock", "Lock", command_queue.setting_steps(1349, 0, 1), now=1000)
+    def test_request_numbers_are_kept_per_step_and_grow_between_plans(self):
+        plan = QueuedCommand("remote_on", "Remote", command_queue.remote_steps(1), now=1000)
         first = plan.req
         self.assertEqual(_req(plan.frame()[3:]), first)
-        self.assertEqual(_req(plan.frame()[3:]), first)  # a retry repeats the number
-        plan.advance(now=1000)
-        self.assertTrue(plan.done)
-        later = QueuedCommand("lock", "Lock", command_queue.setting_steps(1349, 0, 1), now=1001)
-        self.assertGreater(later.req, first)  # the next command never reuses a number
+        self.assertEqual(_req(plan.frame()[3:]), first)  # a retry of a write repeats the number
+        same_second = QueuedCommand("remote_on", "Remote", command_queue.remote_steps(1), now=1000, after=plan.seq)
+        self.assertGreater(same_second.req, first)       # two plans in one second never share a number
 
     def test_remote_on_is_preceded_by_off(self):
-        self.assertEqual(command_queue.setting_steps(REMOTE, 0, 1), [["set", REMOTE, 0, 0], ["set", REMOTE, 0, 1]])
-        self.assertEqual(command_queue.setting_steps(REMOTE, 0, 0), [["set", REMOTE, 0, 0]])
+        self.assertEqual(command_queue.remote_steps(1), [["set", REMOTE, 0, 0], ["set", REMOTE, 0, 1]])
+        self.assertEqual(command_queue.remote_steps(0), [["set", REMOTE, 0, 0]])
 
-    def test_pauses_and_rollback_of_a_raised_output(self):
+    def test_only_01_00_is_success(self):
+        self.assertTrue(QueuedCommand.accepted({"subcmd": 0x01, "result_code": 0}))
+        self.assertFalse(QueuedCommand.accepted({"subcmd": 0x04, "result_code": 0}))  # a refused write
+        self.assertFalse(QueuedCommand.accepted({"subcmd": 0x06, "result_code": 0}))
+        self.assertFalse(QueuedCommand.accepted({"subcmd": 0x01, "result_code": 1}))
+
+    def test_1341_counts_as_raised_once_sent_and_a_sent_script_is_unknown(self):
         plan = QueuedCommand("preheat", "Прогрев", command_queue.direct_steps(4), now=1000)
         self.assertIsNone(plan.give_up(now=1000))
         plan.advance(now=1000)
         self.assertEqual(plan.not_before, 1001.0)
-        plan.advance(now=1002)
-        self.assertEqual(plan.not_before, 1002 + protocol.DIRECT_SCRIPT_PAUSE)
-        self.assertTrue(plan.raised)
-        rollback = plan.give_up(now=1003)
+        plan.mark_sent()                                 # 1341 = 1 went out, the answer is lost
+        rollback = plan.give_up(now=1001)
         self.assertEqual(rollback.steps, [["set", REMOTE, 0, 0]])
         self.assertGreater(rollback.req, plan.req)
-        self.assertFalse(plan.accepted({"subcmd": 0x02, "result_code": 0}))  # a script answers with 0x01
-        self.assertTrue(plan.accepted({"subcmd": 0x01, "result_code": 0}))
+        plan.advance(now=1002)
+        self.assertEqual(plan.not_before, 1002 + protocol.DIRECT_SCRIPT_PAUSE)
+        self.assertTrue(plan.raised and plan.is_script and not plan.unknown)
+        plan.mark_sent()
+        self.assertTrue(plan.unknown)
         plan.advance(now=1010)
         self.assertTrue(plan.done)
         self.assertIsNone(plan.give_up(now=1010))
@@ -146,8 +153,17 @@ class PlanTests(unittest.TestCase):
     def test_survives_json(self):
         plan = QueuedCommand("preheat", "Прогрев", command_queue.direct_steps(4), now=1000)
         plan.advance(now=1000)
+        plan.mark_sent()
         copy = QueuedCommand.from_dict(json.loads(json.dumps(plan.to_dict())))
         self.assertEqual(copy.to_dict(), plan.to_dict())
+
+
+def _at_script(plan):
+    plan.advance()
+    plan.mark_sent()
+    plan.advance()
+    plan.not_before = 0
+    return plan
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -167,19 +183,23 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
         return reader, writer, task
 
-    async def _queue(self, steps):
-        self.rt._queued = QueuedCommand("lock", "Lock", steps)
+    async def _queue(self, steps, action="remote_on"):
+        self.rt._queued = QueuedCommand(action, "Cmd", steps)
         await self.rt._save_queued()
         return self.rt._queued
 
-    async def test_step_rides_behind_auth_and_is_repeated_after_auth_ok(self):
-        plan = await self._queue(command_queue.setting_steps(1349, 0, 1))
+    @staticmethod
+    def _writes(writer):
+        return [p for p in writer.commands() if p[4] != QUERY_SENSOR]
+
+    async def test_write_rides_behind_auth_and_is_repeated_after_auth_ok(self):
+        plan = await self._queue(command_queue.remote_steps(0))
         reader, writer, task = await self._connect()
         self.assertEqual([c for c, _ in writer.frames()], [protocol.CMD_AUTORIZATION, protocol.CMD_COMMAND])
         self.assertEqual(_req(writer.commands()[0]), plan.req)
         reader.feed(AUTH_OK)
         await asyncio.sleep(0.01)
-        self.assertEqual(writer.commands(), [writer.commands()[0]] * 2)  # same frame, same number
+        self.assertEqual(writer.commands(), [writer.commands()[0]] * 2)  # same level, same number
         reader.feed(_answer(plan.req))
         await asyncio.sleep(0.01)
         self.assertIsNone(self.rt._queued)
@@ -187,8 +207,37 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         reader.feed(b"")
         await task
 
-    async def test_unanswered_step_waits_for_the_next_connection_and_a_restart(self):
-        plan = await self._queue(command_queue.setting_steps(1349, 0, 1))
+    async def test_script_is_sent_once_and_without_an_answer_1341_is_lowered(self):
+        plan = _at_script(await self._queue(command_queue.direct_steps(4), "preheat"))
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.2)
+        writes = self._writes(writer)
+        scripts = [p for p in writes if p[4] == protocol.SUBCMD_RUN_CAN_SCRIPT]
+        self.assertEqual(len(scripts), 1)                # not again after «PIN accepted», not on a timeout
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        self.assertEqual(writes[-1][4:], protocol.build_set_setting_frame(1, REMOTE, 0, b"\x00")[7:-4])
+        reader.feed(b"")
+        await task
+
+    async def test_a_script_sent_before_a_restart_is_not_sent_again(self):
+        plan = _at_script(await self._queue(command_queue.direct_steps(4), "preheat"))
+        plan.mark_sent()
+        await self.rt._save_queued()
+        restarted = _runtime(self.temp.name)
+        self.addAsyncCleanup(restarted.stop)
+        restarted._load_queued()
+        self.rt = restarted
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.1)
+        self.assertFalse([p for p in self._writes(writer) if p[4] == protocol.SUBCMD_RUN_CAN_SCRIPT])
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        reader.feed(b"")
+        await task
+
+    async def test_unanswered_write_waits_for_the_next_connection_and_a_restart(self):
+        plan = await self._queue(command_queue.remote_steps(0))
         req = plan.req
         reader, writer, task = await self._connect()
         reader.feed(AUTH_OK)
@@ -205,74 +254,94 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         restarted._load_queued()
         self.assertEqual((restarted._queued.req, restarted._queued.idx), (req, 0))
 
-    async def test_refused_script_lowers_the_raised_output(self):
-        plan = await self._queue(command_queue.direct_steps(4))
-        plan.advance()
+    async def test_lost_answer_to_1341_1_still_lowers_it_when_the_plan_expires(self):
+        plan = await self._queue(command_queue.direct_steps(4), "preheat")
         plan.advance()
         plan.not_before = 0
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.2)                         # 1341 = 1 left unanswered
+        self.assertIs(self.rt._queued, plan)
+        plan.deadline = time.time() + 0.05
+        self.rt._arm_expiry()                            # no new connection: the timer ends the plan
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        reader.feed(b"")
+        await task
+
+    async def test_refused_write_answers_04_00_and_is_not_success(self):
+        plan = await self._queue(command_queue.remote_steps(1))
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.01)
+        reader.feed(_answer(plan.req, subcmd=0x04, code=0))
+        await asyncio.sleep(0.02)
+        self.assertIsNone(self.rt._queued)               # dropped, nothing was raised
+        self.assertEqual({_req(p) for p in writer.commands()}, {plan.req})
+        reader.feed(b"")
+        await task
+
+    async def test_refused_script_lowers_the_raised_output(self):
+        plan = _at_script(await self._queue(command_queue.direct_steps(4), "preheat"))
         reader, writer, task = await self._connect()
         reader.feed(AUTH_OK)
         await asyncio.sleep(0.01)
         reader.feed(_answer(plan.req, subcmd=0x01, code=1))
         await asyncio.sleep(0.01)
         self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
-        last = writer.commands()[-1]
-        self.assertEqual(last, protocol.build_set_setting_frame(self.rt._queued.req, REMOTE, 0, b"\x00")[3:-4])
         reader.feed(b"")
         await task
 
-    async def test_offline_press_is_queued_and_saved(self):
-        result = await self.rt._queue_command("lock", "Lock", command_queue.setting_steps(1349, 0, 1))
+    async def test_ignition_on_stops_the_plan_before_its_first_step(self):
+        self.rt._sensors["ignition"] = True
+        await self._queue(command_queue.direct_steps(4), "preheat")
+        reader, writer, task = await self._connect()
+        reader.feed(AUTH_OK)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self._writes(writer), [])
+        self.assertIsNone(self.rt._queued)
+        reader.feed(b"")
+        await task
+
+    async def test_cancel_is_visible_and_lowers_a_raised_output(self):
+        plan = await self._queue(command_queue.direct_steps(4), "preheat")
+        self.assertEqual(self.rt.snapshot()["queued_command"], "Cmd (1/3)")
+        plan.advance()
+        plan.mark_sent()
+        await self.rt.async_cancel_queued()
+        self.assertEqual(self.rt._queued.steps, [["set", REMOTE, 0, 0]])
+        await self.rt.async_cancel_queued()              # the rollback itself can be cancelled too
+        self.assertEqual(self.rt.snapshot()["queued_command"], "нет")
+        with self.assertRaises(runtime_module.CommandError):
+            await self.rt.async_cancel_queued()
+
+    async def test_press_replaces_a_rollback_or_an_expired_plan_but_not_a_running_one(self):
+        result = await self.rt._queue_command("remote_on", "Remote", command_queue.remote_steps(1))
         self.assertEqual(result, {"success": True, "queued": True})
         self.assertTrue(os.path.exists(self.rt._queued_path()))
-        with self.assertRaises(runtime_module.CommandError):  # a started plan is not replaced
-            self.rt._queued.idx = 1
-            await self.rt._queue_command("lock", "Lock", command_queue.setting_steps(1349, 0, 1))
+        self.rt._queued.idx = 1
+        with self.assertRaises(runtime_module.CommandError):
+            await self.rt._queue_command("remote_on", "Remote", command_queue.remote_steps(1))
+        old = self.rt._queued
+        old.deadline = time.time() - 1                   # expired: no longer blocks
+        await self.rt._queue_command("preheat", "Прогрев", command_queue.direct_steps(4))
+        self.assertGreater(self.rt._queued.req, old.req)
+        self.rt._queued = QueuedCommand("preheat", "Прогрев: откат 1341", [["set", REMOTE, 0, 0]])
+        await self.rt._queue_command("preheat", "Прогрев", command_queue.direct_steps(4))
+        self.assertEqual(self.rt._queued.steps[0], ["set", REMOTE, 0, 0])
 
-    async def test_first_packet_carries_one_sensor_query_without_a_command(self):
+    async def test_first_packet_carries_a_sensor_query_only_with_the_option(self):
         reader, writer, task = await self._connect()
         frames = writer.frames()
         self.assertEqual([c for c, _ in frames], [protocol.CMD_AUTORIZATION, protocol.CMD_COMMAND])
-        self.assertEqual(frames[1][1][4], 0x03)  # query sensor
+        self.assertEqual(frames[1][1][4], QUERY_SENSOR)
         reader.feed(b"")
         await task
-
-    async def test_another_imei_on_this_port_is_dropped(self):
+        self.rt.command_queue = False
         reader, writer, task = await self._connect()
-        reader.feed(AUTH_OK + protocol.build_frame(protocol.CMD_GET_DEV_INF_ANS, OTHER_IMEI.encode()))
-        await asyncio.sleep(0.01)
-        self.assertTrue(writer.transport.aborted)
-        self.assertEqual(self.rt.imei, IMEI)
+        self.assertEqual([c for c, _ in writer.frames()], [protocol.CMD_AUTORIZATION])
         reader.feed(b"")
         await task
-
-
-class _Session:
-    def __init__(self, silent):
-        self.silent = silent
-        self.timeouts = 0
-        self.asked = []
-
-    async def query_sensor(self, sid, sub=0):
-        self.asked.append(sid)
-        if sid in self.silent:
-            self.timeouts += 1
-        return None
-
-
-class PollOrderTests(unittest.IsolatedAsyncioTestCase):
-    async def test_silent_sensors_go_to_the_end(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            rt = _runtime(tmp)
-            rt.poll_mode = runtime_module.POLL_MODE_ALL
-            every = list(protocol.SENSOR_DEFS)
-            session = _Session(set(every[:runtime_module.POLL_SILENT_LIMIT]))
-            await rt._poll_sensors(session)
-            self.assertEqual(session.asked, every[:runtime_module.POLL_SILENT_LIMIT])  # cycle cut short
-            session.asked.clear()
-            await rt._poll_sensors(session)
-            self.assertEqual(session.asked[0], every[runtime_module.POLL_SILENT_LIMIT])
-            self.assertEqual(sorted(session.asked), sorted(every))
 
 
 if __name__ == "__main__":

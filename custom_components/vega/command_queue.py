@@ -1,11 +1,19 @@
-"""A direct command that waits for the tracker across reconnects.
+"""A climate start that waits for the tracker across reconnects (the "Command queue" option).
 
 Behind a mobile operator's whitelist the DPI lets through only the start of a
 TCP session (the authorization and about one more frame), then stalls it, and
 the tracker reconnects about every 30 s. A command sent into such a session
-times out. Here a command is a plan of steps that outlives the session: each
-step rides in the first packet of a new session, right behind the AUTH frame,
-until the tracker answers it or the plan expires.
+times out. Here the direct start (1341 = 0, 1341 = 1, the script) is a plan
+that outlives the session: each step rides in the first packet of a new
+session, right behind the AUTH frame, until the tracker answers it or the plan
+expires.
+
+The tracker does not remember request numbers (rc41.56 only copies the number
+into the answer), so a step that may have run is never sent blind again:
+- a write of 1341 sets a level, and writing the same level again changes
+  nothing, so it is repeated until answered;
+- a script that may have started (sent on a session whose PIN was accepted)
+  is never sent again. With no answer the plan fails, and 1341 is lowered.
 """
 from __future__ import annotations
 
@@ -13,7 +21,7 @@ import time
 
 from . import protocol
 
-QUEUE_TTL_SEC = 20 * 60
+QUEUE_TTL_SEC = 5 * 60
 # Step request numbers live above the per-session counters (they start at 1000),
 # so a number kept from an earlier session never meets a poll query.
 REQ_BASE = 0x40000000
@@ -26,30 +34,30 @@ def direct_steps(slot: int) -> list[list]:
     return [["set", REMOTE, 0, 0], ["set", REMOTE, 0, 1], ["script", slot]]
 
 
-def setting_steps(setting_id: int, sub_id: int, val: int) -> list[list]:
+def remote_steps(val: int) -> list[list]:
     # The car reacts to a 0->1 edge of 1341, not a level: clear it first.
-    pre = [["set", REMOTE, 0, 0]] if setting_id == REMOTE and val == 1 else []
-    return pre + [["set", setting_id, sub_id, val]]
+    return [["set", REMOTE, 0, 0]] + ([["set", REMOTE, 0, 1]] if val == 1 else [])
 
 
 class QueuedCommand:
     """Steps, the one in progress, its request number and the deadline. Saved as JSON."""
 
     def __init__(self, action: str, title: str, steps: list[list], *,
-                 now: float | None = None, seq: int | None = None) -> None:
+                 now: float | None = None, after: int = -1) -> None:
         now = time.time() if now is None else now
         self.action = action
         self.title = title
         self.steps = [list(step) for step in steps]
         self.idx = 0
-        # Numbers keep growing from one command to the next (8 per second of the clock),
-        # so a new command never repeats a number the tracker has already executed.
-        self.seq = (int(now) * 8) % SEQ_WRAP if seq is None else seq
+        # Numbers grow from one command to the next: the millisecond clock, and never below
+        # the number of the plan this one replaces.
+        self.seq = max(int(now * 1000) % SEQ_WRAP, after % SEQ_WRAP)
         self.req: int | None = None
-        self.request_id()  # saved with the plan before the step is ever sent
+        self.request_id()
         self.deadline = now + QUEUE_TTL_SEC
         self.not_before = 0.0
-        self.raised = False  # 1341 is up and the script of the plan has not run yet
+        self.raised = False  # 1341 = 1 may have been written and the script has not run
+        self.sent = False    # the current step went out on a session whose PIN was accepted
 
     def to_dict(self) -> dict:
         return dict(vars(self))
@@ -65,12 +73,16 @@ class QueuedCommand:
     def done(self) -> bool:
         return self.idx >= len(self.steps)
 
-    def request_id(self) -> int:
-        """The same number on every attempt of a step.
+    @property
+    def is_script(self) -> bool:
+        return not self.done and self.steps[self.idx][0] == "script"
 
-        The step may have run while its answer was lost with the stalled
-        session; with the same number the tracker does not run it twice.
-        """
+    @property
+    def unknown(self) -> bool:
+        """A script that may have started and gave no answer: it must not be sent again."""
+        return self.is_script and self.sent
+
+    def request_id(self) -> int:
         if self.req is None:
             self.seq = (self.seq + 1) % SEQ_WRAP
             self.req = REQ_BASE + self.seq
@@ -83,10 +95,16 @@ class QueuedCommand:
         setting_id, sub_id, val = args
         return protocol.build_set_setting_frame(self.request_id(), setting_id, sub_id, bytes([val]))
 
-    def accepted(self, answer: dict) -> bool:
-        if self.steps[self.idx][0] == "script":
-            return answer.get("subcmd") == 0x01 and answer.get("result_code") == 0
-        return answer.get("result_code") == 0
+    def mark_sent(self) -> None:
+        """The step reached a session whose PIN was accepted: it may have run."""
+        self.sent = True
+        if self.steps[self.idx] == ["set", REMOTE, 0, 1]:
+            self.raised = True
+
+    @staticmethod
+    def accepted(answer: dict) -> bool:
+        # Success is 01 00 for a write and for a script; a refused write answers 04 00.
+        return answer.get("subcmd") == 0x01 and answer.get("result_code") == 0
 
     def advance(self, now: float | None = None) -> None:
         """The tracker accepted the step: move on after the pause the car needs."""
@@ -94,19 +112,21 @@ class QueuedCommand:
         kind, *args = self.steps[self.idx]
         self.idx += 1
         self.req = None
+        self.sent = False
         if not self.done:
             self.request_id()
         pause = 0.0
         if kind == "set" and args[0] == REMOTE:
             pause = 1.0 if args[2] == 0 else protocol.DIRECT_SCRIPT_PAUSE
-            self.raised = args[2] == 1 and not self.done
-        else:
+        if kind == "set" and args[0] == REMOTE:
+            self.raised = args[2] == 1
+        elif kind == "script":
             self.raised = False
         self.not_before = now + pause
 
     def give_up(self, now: float | None = None) -> "QueuedCommand | None":
-        """What is left to send when the plan fails: lower 1341 if it was raised for a script."""
+        """What is left to send when the plan fails: lower 1341 if it may be up."""
         if not self.raised:
             return None
         return QueuedCommand(self.action, f"{self.title}: откат 1341", [["set", REMOTE, 0, 0]],
-                             now=now, seq=self.seq)
+                             now=now, after=self.seq)
