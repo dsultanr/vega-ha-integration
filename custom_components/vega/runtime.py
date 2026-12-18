@@ -107,14 +107,14 @@ class VegaSession:
             res = await self._request(frame, req_id, timeout=timeout)
         except asyncio.TimeoutError:
             return {"success": False, "error": "timeout", "elapsed_ms": round((time.time() - t0) * 1000, 1)}
-        data = res.get("data", b"")
-        res_code = data[0] if len(data) > 0 else res.get("result_code", -1)
-        accepted = res_code == 0
+        # The tracker answers a write with <req> <status> <length>: 01 00 on success, 04 00 on
+        # refusal. The length byte is zero either way, so only the status tells them apart.
+        status = res.get("subcmd", -1)
         return {
-            "success": accepted,
+            "success": status == protocol.COMMAND_STATUS_OK,
             "setting_id": setting_id,
             "sub_id": sub_id,
-            "result_code": res_code,
+            "result_code": status,
             "elapsed_ms": round((time.time() - t0) * 1000, 1),
         }
 
@@ -186,12 +186,12 @@ class InjectionSession:
         except asyncio.TimeoutError:
             return {"success": False, "error": "timeout"}
         data = res.get("data", b"")
-        res_code = data[0] if len(data) > 0 else res.get("result_code", -1)
+        status = res.get("subcmd", -1)  # 01 = written, 04 = refused; see VegaSession.set_setting
         _LOGGER.debug(
             "Vega[inject] set_setting %s/%s REPLY subcmd=0x%02X result_code=%s data=%s",
             setting_id, sub_id, res.get("subcmd", -1), res.get("result_code"), data.hex(),
         )
-        return {"success": res_code == 0, "setting_id": setting_id, "sub_id": sub_id, "result_code": res_code}
+        return {"success": status == protocol.COMMAND_STATUS_OK, "setting_id": setting_id, "sub_id": sub_id, "result_code": status}
 
     async def run_can_script(self, slot: int, timeout: float = 6.0) -> dict:
         """Start the CAN script of a slot (COMMAND 0x43). The tracker answers <req> 01 00."""

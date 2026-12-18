@@ -957,6 +957,10 @@ def iter_frames(buf: bytearray):
         yield cmd, payload
 
 
+# First byte of a COMMAND_ANS after the request number: 1 = done, 4 = refused, 6 = busy.
+COMMAND_STATUS_OK = 0x01
+
+
 def parse_command_ans(payload: bytes):
     """Parse a CMD_COMMAND_ANS payload. Returns a dict or None if too short.
 

@@ -51,9 +51,8 @@ class RemoteSession:
     async def set_setting(self, setting_id, sub_id, val, timeout=6):
         response = await self.call('write', setting_id, sub_id, val.hex(), timeout)
         parsed = protocol.parse_command_ans(bytes.fromhex(response['payload'])) or {}
-        data = parsed.get('data', b'')
-        result = data[0] if data else parsed.get('result_code', -1)
-        return {'success':result == 0,'setting_id':setting_id,'sub_id':sub_id,'result_code':result}
+        result = parsed.get('subcmd', -1)  # 01 = written, 04 = refused
+        return {'success':result == protocol.COMMAND_STATUS_OK,'setting_id':setting_id,'sub_id':sub_id,'result_code':result}
 
 
 class NoAck:
