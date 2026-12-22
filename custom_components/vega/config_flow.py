@@ -33,6 +33,8 @@ from .const import (
     DEFAULT_DIRECT_CONTROL,
     CONF_LOG_DOWNLINK,
     DEFAULT_LOG_DOWNLINK,
+    CONF_COMMAND_QUEUE,
+    DEFAULT_COMMAND_QUEUE,
     DEFAULT_IMEI,
     DEFAULT_PIN,
     DEFAULT_PIN2,
@@ -145,6 +147,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             {
                 vol.Required(CONF_PROXY_MODE, default=was_proxy): selector.BooleanSelector(),
                 vol.Required(CONF_DIRECT_CONTROL, default=bool(current.get(CONF_DIRECT_CONTROL, legacy))): selector.BooleanSelector(),
+                vol.Required(
+                    CONF_COMMAND_QUEUE, default=bool(current.get(CONF_COMMAND_QUEUE, DEFAULT_COMMAND_QUEUE))
+                ): selector.BooleanSelector(),
             }
         )
         return self.async_show_form(step_id="mode", data_schema=schema)

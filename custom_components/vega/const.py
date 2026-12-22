@@ -67,6 +67,9 @@ DEFAULT_POLL_INTERVAL = 30
 # global purge_keep_days.
 CONF_LOG_DOWNLINK = "log_downlink"
 DEFAULT_LOG_DOWNLINK = False
+# Direct mode: keep a climate start until the tracker takes it (command_queue.py). Off by default.
+CONF_COMMAND_QUEUE = "command_queue"
+DEFAULT_COMMAND_QUEUE = False
 DOWNLINK_EVENT = "vega_downlink"
 
 PLATFORMS = ["sensor", "binary_sensor", "button", "device_tracker", "switch"]
@@ -178,6 +181,7 @@ SENSOR_TYPES = {
     "satellites": ("Satellites", None, None, "mdi:satellite-variant", "satellites", SensorStateClass.MEASUREMENT),
     "hdop": ("GPS HDOP", None, None, "mdi:signal", "hdop", SensorStateClass.MEASUREMENT),
     "course": ("Course", "°", None, "mdi:compass", "course", SensorStateClass.MEASUREMENT),
+    "queued_command": ("Queued Command", None, None, "mdi:timer-sand", "queued_command", None),
     "polled_sensors": ("Polled Sensors", None, None, "mdi:playlist-check", "polled_sensors", SensorStateClass.MEASUREMENT),
     "position_time": ("Position Time", None, SensorDeviceClass.TIMESTAMP, "mdi:crosshairs-gps", "position_time", None),
     "last_online": ("Last Online", None, SensorDeviceClass.TIMESTAMP, "mdi:clock-outline", "last_online", None),

@@ -141,7 +141,8 @@ class OptionsMenuTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switching_proxy_mode_on_asks_for_the_cloud_address_before_saving(self):
         handler, _ = _flow({"proxy_mode": False})
-        self.assertEqual((await handler.async_step_mode())["fields"], {"proxy_mode": False, "direct_control": False})
+        self.assertEqual((await handler.async_step_mode())["fields"], {"proxy_mode": False, "direct_control": False,
+                                                                       "command_queue": False})
         step = await handler.async_step_mode({"proxy_mode": True, "direct_control": True})
         self.assertEqual((step["type"], step["step_id"]), ("form", "cloud"))
         saved = await handler.async_step_cloud({"upstream_host": "cloud.example", "upstream_port": 21123})
@@ -180,7 +181,7 @@ class OptionsMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((runtime.learned_pin, entry.data, form["fields"]["log_downlink"]), ("9999", {"learned_pin": "9999"}, True))
 
     def test_every_step_and_field_is_translated(self):
-        steps = {"init": [], "connection": ["port", "imei", "pin", "pin2"], "mode": ["proxy_mode", "direct_control"],
+        steps = {"init": [], "connection": ["port", "imei", "pin", "pin2"], "mode": ["proxy_mode", "direct_control", "command_queue"],
                  "polling": ["poll_mode", "poll_interval"], "cloud": ["upstream_host", "upstream_port"],
                  "combine_copy": ["combine_upstream"], "maintenance": ["log_downlink", "read_tracker", "forget_learned_pin"]}
         for name in ("strings.json", "translations/en.json", "translations/ru.json"):
