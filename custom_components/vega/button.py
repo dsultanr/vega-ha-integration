@@ -65,12 +65,39 @@ async def async_setup_entry(
         if to_add:
             async_add_entities(to_add)
 
+    # Visible only with the "Command queue" option: cancels a climate start that waits for the tracker.
+    if coordinator.runtime.command_queue:
+        async_add_entities([VegaCancelQueuedButton(coordinator)])
+
     # Buttons are NOT added by default until settings/scripts are read from tracker.
     # If scripts were already restored from disk on startup, add them now.
     _sync_buttons()
 
     # Dynamically register buttons when scripts are read from the tracker.
     entry.async_on_unload(coordinator.async_add_listener(_sync_buttons))
+
+
+class VegaCancelQueuedButton(CoordinatorEntity, ButtonEntity):
+    """Drops the command waiting in the queue; a raised 1341 is still lowered."""
+
+    _attr_icon = "mdi:timer-cancel"
+    _attr_name = "Cancel Queued Command"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"vega_{coordinator.imei}_cancel_queued"
+        self.entity_id = f"button.vega_{coordinator.imei}_cancel_queued"
+        self._attr_device_info = build_device_info(coordinator.imei, coordinator.device_name, coordinator.entry_id)
+
+    @property
+    def available(self) -> bool:
+        return bool((self.coordinator.data or {}).get("queued_command_active"))
+
+    async def async_press(self) -> None:
+        try:
+            await self.coordinator.runtime.async_cancel_queued()
+        except CommandError as err:
+            raise HomeAssistantError(str(err)) from err
 
 
 class VegaButton(CoordinatorEntity, ButtonEntity):

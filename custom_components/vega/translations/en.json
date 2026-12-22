@@ -45,14 +45,16 @@
       },
       "mode": {
         "title": "Operating mode",
-        "description": "The same two switches as on the device page.",
+        "description": "Proxy Mode and Direct Control are the same switches as on the device page.",
         "data": {
           "proxy_mode": "Proxy Mode",
-          "direct_control": "Direct Control"
+          "direct_control": "Direct Control",
+          "command_queue": "Command queue (whitelisted SIM)"
         },
         "data_description": {
           "proxy_mode": "Traffic is relayed to the Evolute cloud, so the vehicle's own app stays online, and the PIN and IMEI are learned from the exchange. Off: Home Assistant answers the tracker itself.",
-          "direct_control": "Allows the buttons and the watchdog to write to the tracker. Off: nothing is written to the vehicle."
+          "direct_control": "Allows the buttons and the watchdog to write to the tracker. Off: nothing is written to the vehicle.",
+          "command_queue": "With Direct Control and Proxy Mode off, Preheat, Cooling and Remote On/Off wait up to 5 minutes for the tracker and ride in the first packet of its next sessions. A script that may have started is never sent again; if a step fails, 1341 is lowered. Locks, the trunk and the horn are never queued. The waiting command is shown by the Queued Command sensor and can be cancelled with its button. Off by default."
         }
       },
       "polling": {
